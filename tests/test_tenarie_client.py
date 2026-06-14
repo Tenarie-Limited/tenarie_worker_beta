@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+from unittest import TestCase
+
+from tenarie_client.client import TenarieCoreClient
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
+
+
+class _FakeSession:
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+
+    def request(self, **kwargs):
+        self.calls.append(kwargs)
+        return _FakeResponse(self.payload)
+
+
+class TenarieCoreClientTests(TestCase):
+    def test_client_rejects_non_https_base_url(self):
+        with self.assertRaises(ValueError) as exc:
+            TenarieCoreClient(
+                base_url="http://tenant.example.com",
+                api_token="worker-token",
+            )
+
+        self.assertIn("https://", str(exc.exception))
+
+    def test_claim_jobs_uses_bearer_token_and_expected_path(self):
+        session = _FakeSession(
+            {
+                "jobs": [
+                    {
+                        "job_id": "job-1",
+                        "workflow_execution_id": "exec-1",
+                        "workflow_step_execution_id": "step-1",
+                        "scope_type": "tenant_global",
+                        "source_stream": "custom_api",
+                        "source_action": "get",
+                        "capability_key": "custom_api:get_json",
+                    }
+                ]
+            }
+        )
+        client = TenarieCoreClient(
+            base_url="https://tenant.example.com",
+            api_token="worker-token",
+            session=session,
+        )
+
+        jobs = client.claim_jobs(
+            worker_id="worker-1",
+            capability_keys=["custom_api:get_json"],
+            max_jobs=5,
+        )
+
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(
+            session.calls[0]["url"],
+            "https://tenant.example.com/api/v1/workflows/connector-jobs/claim/",
+        )
+        self.assertEqual(
+            session.calls[0]["headers"]["Authorization"],
+            "Bearer worker-token",
+        )

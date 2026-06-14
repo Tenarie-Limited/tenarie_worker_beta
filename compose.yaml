@@ -1,0 +1,62 @@
+x-worker-common: &worker-common
+  build:
+    context: .
+  image: tenarie-connector-worker:latest
+  env_file:
+    - .env
+  restart: unless-stopped
+  stop_grace_period: 30s
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp
+
+services:
+  redis:
+    image: redis:7-alpine
+    env_file:
+      - .env
+    command:
+      - /bin/sh
+      - -c
+      - exec redis-server --appendonly yes --save 60 1000 --requirepass "$${REDIS_PASSWORD}"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep PONG >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  worker-poller:
+    <<: *worker-common
+    command: ["python", "manage.py", "run_connector_worker_poller"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "manage.py", "worker_healthcheck", "--check-broker"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  worker-executor:
+    <<: *worker-common
+    command: ["celery", "-A", "config.celery", "worker", "-l", "info"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A config.celery inspect ping -d celery@$${HOSTNAME} >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  redis-data:

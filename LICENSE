@@ -1,0 +1,136 @@
+Tenarie Connector Worker Beta License
+Copyright (c) 2026 Tenarie Limited. All rights reserved.
+
+IMPORTANT: THIS LICENSE IS NOT AN OPEN SOURCE LICENSE. THE TENARIE CONNECTOR
+WORKER IS MADE PUBLICLY AVAILABLE FOR INSPECTION, DOWNLOAD, AND CUSTOMER
+INTEGRATION ONLY UNDER THE TERMS BELOW.
+
+1. Definitions
+
+"Worker" means the software, source code, configuration, documentation, and
+related materials contained in this repository.
+
+"Tenarie" means Tenarie Limited.
+
+"Valid Tenarie License" means an active, paid, trial, evaluation, or other
+written right granted by Tenarie to use the Tenarie product and related
+services.
+
+"You" and "Your" mean the individual or legal entity exercising rights under
+this License.
+
+2. License Grant
+
+Subject to Your ongoing compliance with this License and Your possession of a
+Valid Tenarie License, Tenarie grants You a limited, revocable,
+non-exclusive, non-transferable, non-sublicensable license to:
+
+- download and access the Worker;
+- review and audit the Worker source code internally;
+- install, run, configure, and use the Worker solely for Your internal
+  business use with Tenarie;
+- modify the Worker solely as needed to integrate Your own approved API
+  services, systems, or infrastructure with Tenarie for Your internal use; and
+- make a reasonable number of internal copies necessary for backup,
+  deployment, and disaster recovery.
+
+3. License Conditions
+
+You may exercise the rights above only while You maintain a Valid Tenarie
+License. If Your Valid Tenarie License ends, is suspended, or is terminated,
+Your rights under this License immediately end and You must stop using the
+Worker.
+
+You are responsible for:
+
+- reviewing the Worker code and documentation before deployment;
+- validating the Worker in Your environment;
+- securely configuring secrets, network boundaries, logging, and storage; and
+- ensuring the Worker is suitable for Your integration and compliance needs.
+
+4. Restrictions
+
+Except as expressly allowed by Section 2, You may not:
+
+- sell, resell, sublicense, lease, rent, timeshare, distribute, or otherwise
+  provide the Worker to any third party;
+- publish, host, or operate the Worker as a standalone commercial offering,
+  managed service, or service bureau;
+- use the Worker for the benefit of any third party except as part of Your own
+  internal use of Tenarie;
+- remove or alter copyright, trademark, attribution, or other proprietary
+  notices;
+- represent the Worker as open source or as licensed under any OSI-approved
+  license;
+- use the Worker after Your Valid Tenarie License has expired or terminated; or
+- use the Worker in violation of applicable law, regulation, or third-party
+  rights.
+
+5. Ownership
+
+The Worker is licensed, not sold. Tenarie and its licensors retain all right,
+title, and interest in and to the Worker, including all intellectual property
+rights. Except for the limited rights expressly granted in this License, no
+other rights are granted by implication, estoppel, or otherwise.
+
+6. Feedback
+
+If You provide suggestions, enhancement requests, ideas, or other feedback
+about the Worker, Tenarie may use that feedback without restriction and
+without any obligation to You.
+
+7. Beta Status
+
+The Worker is provided as beta software. Features may change, be incomplete,
+contain defects, or be withdrawn at any time. The Worker may not be suitable
+for production use in every environment without Your own review, testing, and
+hardening.
+
+8. Disclaimer of Warranties
+
+THE WORKER IS PROVIDED "AS IS" AND "AS AVAILABLE," WITH ALL FAULTS. TO THE
+MAXIMUM EXTENT PERMITTED BY LAW, TENARIE DISCLAIMS ALL WARRANTIES, WHETHER
+EXPRESS, IMPLIED, STATUTORY, OR OTHERWISE, INCLUDING ANY IMPLIED WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, NON-INFRINGEMENT,
+AVAILABILITY, SECURITY, RELIABILITY, ACCURACY, OR QUIET ENJOYMENT.
+
+TENARIE DOES NOT WARRANT THAT THE WORKER WILL MEET YOUR REQUIREMENTS, OPERATE
+WITHOUT INTERRUPTION, BE ERROR-FREE, OR PREVENT LOSS, DAMAGE, OR SECURITY
+INCIDENTS.
+
+9. Limitation of Liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, TENARIE WILL NOT BE LIABLE FOR ANY
+INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, PUNITIVE, OR CONSEQUENTIAL DAMAGES,
+OR FOR ANY LOSS OF PROFITS, REVENUE, DATA, GOODWILL, BUSINESS INTERRUPTION, OR
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES, ARISING OUT OF OR RELATED TO THE
+WORKER OR THIS LICENSE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, TENARIE'S TOTAL AGGREGATE LIABILITY
+ARISING OUT OF OR RELATED TO THE WORKER OR THIS LICENSE WILL NOT EXCEED THE
+AMOUNT YOU PAID TO TENARIE FOR THE APPLICABLE TENARIE LICENSE DURING THE
+TWELVE (12) MONTHS PRECEDING THE EVENT GIVING RISE TO THE CLAIM, OR ONE
+HUNDRED UNITED STATES DOLLARS (US$100), WHICHEVER IS GREATER.
+
+10. Termination
+
+This License terminates automatically if You breach it. Upon termination, You
+must stop using the Worker and destroy or securely remove all copies in Your
+possession or control, except to the extent retention is required by law.
+
+Sections 4 through 12 survive termination.
+
+11. Governing Law
+
+This License is governed by the laws of the jurisdiction specified in Your
+applicable Tenarie agreement. If no such agreement specifies governing law,
+this License is governed by the laws of New Zealand, excluding conflict of law
+rules.
+
+12. Entire Agreement
+
+This License is the complete agreement for the Worker unless a separate
+written agreement with Tenarie governs Your use of the Worker, in which case
+that agreement controls to the extent of any conflict.
+
+If You do not agree to this License, do not use the Worker.
