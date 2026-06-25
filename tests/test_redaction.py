@@ -48,6 +48,32 @@ class RedactionHelperTests(TestCase):
         self.assertEqual(summary["reference_key"], "CONNECTOR_AUTH_HEADER")
         self.assertEqual(summary["header_name"], "X-API-Key")
 
+    def test_summarize_auth_payload_redacts_api_key_query_mode(self):
+        summary = summarize_auth_payload(
+            {
+                "mode": "api_key_query",
+                "secret_backend": "environment",
+                "reference_key": "CONNECTOR_AUTH_QUERY",
+                "query_param_name": "api_key",
+            }
+        )
+
+        self.assertEqual(summary["reference_key"], "CONNECTOR_AUTH_QUERY")
+        self.assertEqual(summary["query_param_name"], "api_key")
+
+    def test_summarize_auth_payload_redacts_basic_auth_mode(self):
+        summary = summarize_auth_payload(
+            {
+                "mode": "basic_auth",
+                "secret_backend": "environment",
+                "reference_key": "CONNECTOR_AUTH_PASSWORD",
+                "username": "api-user",
+            }
+        )
+
+        self.assertEqual(summary["reference_key"], "CONNECTOR_AUTH_PASSWORD")
+        self.assertEqual(summary["username"], "api-user")
+
     def test_sanitize_error_details_redacts_nested_sensitive_fields(self):
         sanitized = sanitize_error_details(
             {

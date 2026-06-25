@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from hashlib import sha256
 import ipaddress
@@ -21,6 +22,8 @@ BLOCKED_HOSTNAMES = {
 }
 VARIABLE_TOKEN_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 ENVIRONMENT_REFERENCE_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{1,254}$")
+GENERIC_API_EXECUTION_PLAN_CONTRACT_VERSION = "generic_api.v1"
+_MISSING = object()
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,95 @@ class _ConnectorStepExecutionResult:
     response_hash: str
 
 
+@dataclass(frozen=True)
+class _JsonRequestResult:
+    """Validated JSON response details for one outbound request."""
+
+    payload: Any
+    status_code: int
+    response_hash: str
+
+
+def execute_custom_api_execution_plan(
+    source_payload: dict[str, Any],
+    *,
+    connect_timeout_seconds: int,
+    read_timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> CustomApiExecutionResult:
+    """Execute one versioned custom-API source plan."""
+    execution_plan = source_payload.get("execution_plan", {}) or {}
+    if not isinstance(execution_plan, dict):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker execution plan must be a JSON object.",
+            retryable=False,
+        )
+
+    contract_version = str(execution_plan.get("contract_version") or "").strip()
+    if contract_version != GENERIC_API_EXECUTION_PLAN_CONTRACT_VERSION:
+        raise WorkerExecutionError(
+            category="unsupported_execution_plan",
+            message="Worker execution plan version is not supported.",
+            retryable=False,
+            details={"contract_version": contract_version},
+        )
+
+    execution_mode = str(execution_plan.get("execution_mode") or "").strip()
+    plan_steps = execution_plan.get("steps", []) or []
+    if not isinstance(plan_steps, list) or not plan_steps:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker execution plan requires at least one request step.",
+            retryable=False,
+        )
+
+    if execution_mode == "single_request":
+        plan_step = plan_steps[0] if isinstance(plan_steps[0], dict) else {}
+        if len(plan_steps) != 1 or str(plan_step.get("step_type") or "").strip() != "connector_get":
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker single-request execution plans require one connector_get step.",
+                retryable=False,
+            )
+        return execute_custom_api_get(
+            {
+                "step_key": str(plan_step.get("step_key") or "").strip(),
+                "base_url": source_payload.get("base_url", ""),
+                "request": plan_step.get("request", {}) or {},
+                "limits": plan_step.get("limits", {}) or {},
+                "pagination": plan_step.get("pagination", {}) or {},
+                "checkpointing": plan_step.get("checkpointing", {}) or {},
+                "response_handling": plan_step.get("response_handling", {}) or {},
+                "normalization": plan_step.get("normalization", {}) or {},
+                "auth": source_payload.get("auth", {}) or {},
+            },
+            connect_timeout_seconds=connect_timeout_seconds,
+            read_timeout_seconds=read_timeout_seconds,
+            session=session,
+        )
+
+    if execution_mode == "linear_steps":
+        return execute_custom_api_linear_steps(
+            {
+                "base_url": source_payload.get("base_url", ""),
+                "auth": source_payload.get("auth", {}) or {},
+                "connector_steps": plan_steps,
+                "final_output_alias": str(execution_plan.get("final_output_alias") or ""),
+            },
+            connect_timeout_seconds=connect_timeout_seconds,
+            read_timeout_seconds=read_timeout_seconds,
+            session=session,
+        )
+
+    raise WorkerExecutionError(
+        category="invalid_request_configuration",
+        message="Worker execution plan uses an unsupported execution mode.",
+        retryable=False,
+        details={"execution_mode": execution_mode},
+    )
+
+
 def execute_custom_api_get(
     source_payload: dict[str, Any],
     *,
@@ -62,6 +154,10 @@ def execute_custom_api_get(
     base_url = str(source_payload.get("base_url") or "").strip()
     request_payload = source_payload.get("request", {}) or {}
     limits = source_payload.get("limits", {}) or {}
+    pagination = source_payload.get("pagination", {}) or {}
+    checkpointing = source_payload.get("checkpointing", {}) or {}
+    response_handling = source_payload.get("response_handling", {}) or {}
+    normalization = source_payload.get("normalization", {}) or {}
     auth_payload = source_payload.get("auth", {}) or {}
 
     path = str(request_payload.get("path") or "").strip()
@@ -90,12 +186,17 @@ def execute_custom_api_get(
 
     step_result = _execute_custom_api_request(
         method="GET",
+        step_key=str(source_payload.get("step_key") or "").strip(),
         base_url=base_url,
         path=path,
         query_params=query_params,
         body_json=None,
         auth_payload=auth_payload,
         max_response_bytes=max_response_bytes,
+        pagination=pagination,
+        checkpointing=checkpointing,
+        response_handling=response_handling,
+        normalization=normalization,
         connect_timeout_seconds=connect_timeout_seconds,
         timeout_seconds=timeout_seconds,
         session=session,
@@ -139,6 +240,7 @@ def execute_custom_api_linear_steps(
     execution_context: dict[str, Any] = {}
     executed_steps: list[dict[str, Any]] = []
     step_hashes: list[dict[str, str]] = []
+    checkpoint_summaries: list[dict[str, Any]] = []
 
     for connector_step in connector_steps:
         step_type = str(connector_step.get("step_type") or "").strip()
@@ -146,6 +248,10 @@ def execute_custom_api_linear_steps(
         output_alias = str(connector_step.get("output_alias") or step_key).strip()
         request_payload = connector_step.get("request", {}) or {}
         limits = connector_step.get("limits", {}) or {}
+        pagination = connector_step.get("pagination", {}) or {}
+        checkpointing = connector_step.get("checkpointing", {}) or {}
+        response_handling = connector_step.get("response_handling", {}) or {}
+        normalization = connector_step.get("normalization", {}) or {}
         max_response_bytes = int(limits.get("max_response_bytes", 1048576))
         timeout_seconds = int(limits.get("timeout_seconds", read_timeout_seconds))
 
@@ -168,16 +274,24 @@ def execute_custom_api_linear_steps(
 
         step_result = _execute_custom_api_request(
             method=method,
+            step_key=step_key,
             base_url=base_url,
             path=str(rendered_path or ""),
             query_params=rendered_query_params,
             body_json=rendered_body_json,
             auth_payload=auth_payload,
             max_response_bytes=max_response_bytes,
+            pagination=pagination,
+            checkpointing=checkpointing,
+            response_handling=response_handling,
+            normalization=normalization,
             connect_timeout_seconds=connect_timeout_seconds,
             timeout_seconds=timeout_seconds,
             session=session,
         )
+        checkpoint_summary = step_result.summary.get("checkpoint", {}) or {}
+        if isinstance(checkpoint_summary, dict) and checkpoint_summary:
+            checkpoint_summaries.append(checkpoint_summary)
 
         execution_context[output_alias] = {
             "records": step_result.records,
@@ -219,6 +333,7 @@ def execute_custom_api_linear_steps(
             "records_count": len(final_records),
             "final_output_alias": resolved_final_output_alias,
             "executed_steps": executed_steps,
+            "checkpoints": checkpoint_summaries,
             **final_summary,
         },
         evidence={
@@ -233,10 +348,257 @@ def execute_custom_api_linear_steps(
 def _build_request_url(*, base_url: str, path: str) -> str:
     """Build one absolute request URL from the connector base URL and path."""
     normalized_base = str(base_url or "").strip().rstrip("/") + "/"
-    return urljoin(normalized_base, path.lstrip("/"))
+    normalized_path = _normalize_request_path(path)
+    request_url = urljoin(normalized_base, normalized_path.lstrip("/"))
+    if _extract_origin(request_url) != _extract_origin(normalized_base):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker request paths must stay on the configured connector origin.",
+            retryable=False,
+        )
+    return request_url
 
 
 def _execute_custom_api_request(
+    *,
+    method: str,
+    step_key: str,
+    base_url: str,
+    path: str,
+    query_params: dict[str, Any],
+    body_json: dict[str, Any] | None,
+    auth_payload: dict[str, Any],
+    max_response_bytes: int,
+    pagination: dict[str, Any],
+    checkpointing: dict[str, Any],
+    response_handling: dict[str, Any],
+    normalization: dict[str, Any],
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> _ConnectorStepExecutionResult:
+    """Execute one safe outbound request for a compiled connector step."""
+    normalized_pagination = pagination or {}
+    if not isinstance(normalized_pagination, dict):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker pagination configuration must be a JSON object.",
+            retryable=False,
+        )
+    normalized_checkpointing = _normalize_checkpointing_config(
+        checkpointing=checkpointing,
+        method=method,
+        step_key=step_key,
+    )
+    pagination_mode = str(normalized_pagination.get("mode") or "").strip()
+    if pagination_mode == "page_number":
+        try:
+            start_page = int(normalized_pagination.get("start_page") or 1)
+            max_pages = int(normalized_pagination.get("max_pages") or 1)
+        except (TypeError, ValueError) as exc:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker page-number pagination requires numeric start_page and max_pages values.",
+                retryable=False,
+            ) from exc
+        return _execute_page_number_paginated_request(
+            method=method,
+            step_key=step_key,
+            base_url=base_url,
+            path=path,
+            query_params=query_params,
+            body_json=body_json,
+            auth_payload=auth_payload,
+            max_response_bytes=max_response_bytes,
+            checkpointing=normalized_checkpointing,
+            response_handling=response_handling,
+            normalization=normalization,
+            page_param=str(normalized_pagination.get("page_param") or "").strip(),
+            start_page=start_page,
+            max_pages=max_pages,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+    if pagination_mode == "offset_limit":
+        try:
+            start_offset = int(normalized_pagination.get("start_offset") or 0)
+            page_size = int(normalized_pagination.get("page_size") or 100)
+            max_pages = int(normalized_pagination.get("max_pages") or 1)
+        except (TypeError, ValueError) as exc:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker offset-limit pagination requires numeric start_offset, page_size, and max_pages values.",
+                retryable=False,
+            ) from exc
+        return _execute_offset_limit_paginated_request(
+            method=method,
+            step_key=step_key,
+            base_url=base_url,
+            path=path,
+            query_params=query_params,
+            body_json=body_json,
+            auth_payload=auth_payload,
+            max_response_bytes=max_response_bytes,
+            checkpointing=normalized_checkpointing,
+            response_handling=response_handling,
+            normalization=normalization,
+            offset_param=str(normalized_pagination.get("offset_param") or "").strip(),
+            limit_param=str(normalized_pagination.get("limit_param") or "").strip(),
+            start_offset=start_offset,
+            page_size=page_size,
+            max_pages=max_pages,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+    if pagination_mode == "cursor_token":
+        page_size_param = str(normalized_pagination.get("page_size_param") or "").strip()
+        raw_page_size = normalized_pagination.get("page_size")
+        if bool(page_size_param) != bool(raw_page_size not in ("", None)):
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker cursor-token pagination requires page_size_param and page_size together when either is configured.",
+                retryable=False,
+            )
+        try:
+            max_pages = int(normalized_pagination.get("max_pages") or 1)
+            page_size = int(raw_page_size) if raw_page_size not in ("", None) else None
+        except (TypeError, ValueError) as exc:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker cursor-token pagination requires numeric page_size and max_pages values.",
+                retryable=False,
+            ) from exc
+        return _execute_cursor_token_paginated_request(
+            method=method,
+            step_key=step_key,
+            base_url=base_url,
+            path=path,
+            query_params=query_params,
+            body_json=body_json,
+            auth_payload=auth_payload,
+            max_response_bytes=max_response_bytes,
+            checkpointing=normalized_checkpointing,
+            response_handling=response_handling,
+            normalization=normalization,
+            cursor_param=str(normalized_pagination.get("cursor_param") or "").strip(),
+            next_cursor_path=str(normalized_pagination.get("next_cursor_path") or "").strip(),
+            page_size_param=page_size_param,
+            page_size=page_size,
+            max_pages=max_pages,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+    if pagination_mode == "next_link":
+        try:
+            max_pages = int(normalized_pagination.get("max_pages") or 1)
+        except (TypeError, ValueError) as exc:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker next-link pagination requires a numeric max_pages value.",
+                retryable=False,
+            ) from exc
+        return _execute_next_link_paginated_request(
+            method=method,
+            step_key=step_key,
+            base_url=base_url,
+            path=path,
+            query_params=query_params,
+            body_json=body_json,
+            auth_payload=auth_payload,
+            max_response_bytes=max_response_bytes,
+            checkpointing=normalized_checkpointing,
+            response_handling=response_handling,
+            normalization=normalization,
+            next_link_path=str(normalized_pagination.get("next_link_path") or "").strip(),
+            max_pages=max_pages,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+    if pagination_mode:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker pagination mode is not supported.",
+            retryable=False,
+            details={"mode": pagination_mode},
+        )
+
+    return _execute_single_custom_api_request(
+        method=method,
+        step_key=step_key,
+        base_url=base_url,
+        path=path,
+        query_params=query_params,
+        body_json=body_json,
+        auth_payload=auth_payload,
+        max_response_bytes=max_response_bytes,
+        checkpointing=normalized_checkpointing,
+        response_handling=response_handling,
+        normalization=normalization,
+        connect_timeout_seconds=connect_timeout_seconds,
+        timeout_seconds=timeout_seconds,
+        session=session,
+    )
+
+
+def _execute_single_custom_api_request(
+    *,
+    method: str,
+    step_key: str,
+    base_url: str,
+    path: str,
+    query_params: dict[str, Any],
+    body_json: dict[str, Any] | None,
+    auth_payload: dict[str, Any],
+    max_response_bytes: int,
+    checkpointing: dict[str, Any],
+    response_handling: dict[str, Any],
+    normalization: dict[str, Any],
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> _ConnectorStepExecutionResult:
+    """Execute one non-paginated outbound request for a compiled connector step."""
+    json_result = _perform_json_request(
+        method=method,
+        base_url=base_url,
+        path=path,
+        query_params=_apply_checkpoint_query_params(
+            query_params=query_params,
+            checkpointing=checkpointing,
+        ),
+        body_json=body_json,
+        auth_payload=auth_payload,
+        max_response_bytes=max_response_bytes,
+        connect_timeout_seconds=connect_timeout_seconds,
+        timeout_seconds=timeout_seconds,
+        session=session,
+    )
+    records, payload_summary = _normalize_records(
+        json_result.payload,
+        response_handling=response_handling,
+        normalization=normalization,
+    )
+    return _ConnectorStepExecutionResult(
+        records=records,
+        summary={
+            "http_status": json_result.status_code,
+            "records_count": len(records),
+            **_build_checkpoint_summary(
+                payload=json_result.payload,
+                checkpointing=checkpointing,
+                step_key=step_key,
+            ),
+            **payload_summary,
+        },
+        response_hash=json_result.response_hash,
+    )
+
+
+def _perform_json_request(
     *,
     method: str,
     base_url: str,
@@ -248,18 +610,48 @@ def _execute_custom_api_request(
     connect_timeout_seconds: int,
     timeout_seconds: int,
     session: requests.Session | None = None,
-) -> _ConnectorStepExecutionResult:
-    """Execute one safe outbound request for a compiled connector step."""
+) -> _JsonRequestResult:
+    """Execute one outbound request and return the validated JSON payload."""
     request_url = _build_request_url(base_url=base_url, path=path)
+    return _perform_json_request_to_url(
+        method=method,
+        request_url=request_url,
+        query_params=query_params,
+        body_json=body_json,
+        auth_payload=auth_payload,
+        max_response_bytes=max_response_bytes,
+        connect_timeout_seconds=connect_timeout_seconds,
+        timeout_seconds=timeout_seconds,
+        session=session,
+    )
+
+
+def _perform_json_request_to_url(
+    *,
+    method: str,
+    request_url: str,
+    query_params: dict[str, Any] | None,
+    body_json: dict[str, Any] | None,
+    auth_payload: dict[str, Any],
+    max_response_bytes: int,
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> _JsonRequestResult:
+    """Execute one outbound request to one fully resolved URL."""
     _validate_destination_url(request_url)
     headers = _build_auth_headers(auth_payload)
     transport = session or requests.Session()
 
     request_kwargs = {
-        "params": query_params,
+        "params": _apply_auth_query_params(
+            query_params=query_params,
+            auth_payload=auth_payload,
+        ),
         "headers": headers,
         "timeout": (connect_timeout_seconds, timeout_seconds),
         "allow_redirects": False,
+        "stream": True,
     }
     if method.upper() == "GET":
         response = transport.get(request_url, **request_kwargs)
@@ -272,53 +664,789 @@ def _execute_custom_api_request(
             retryable=False,
         )
 
-    _raise_for_error_response(response)
-
-    content_length = _parse_content_length_header(response.headers.get("Content-Length"))
-    if content_length is not None and content_length > max_response_bytes:
-        raise WorkerExecutionError(
-            category="response_too_large",
-            message="Remote API response exceeded the configured size limit.",
-            retryable=False,
-        )
-
-    response_bytes = response.content
-    if len(response_bytes) > max_response_bytes:
-        raise WorkerExecutionError(
-            category="response_too_large",
-            message="Remote API response exceeded the configured size limit.",
-            retryable=False,
-        )
-
-    content_type = str(response.headers.get("Content-Type") or "").lower()
-    if "application/json" not in content_type:
-        raise WorkerExecutionError(
-            category="invalid_response_content_type",
-            message="Remote API response must be JSON.",
-            retryable=False,
-            details={"content_type": content_type},
-        )
-
     try:
-        payload = response.json()
-    except json.JSONDecodeError as exc:
-        raise WorkerExecutionError(
-            category="invalid_response_json",
-            message="Remote API response could not be parsed as JSON.",
-            retryable=False,
-        ) from exc
+        _raise_for_error_response(response)
 
-    records, payload_summary = _normalize_records(payload)
-    response_hash = sha256(response_bytes).hexdigest()
-    return _ConnectorStepExecutionResult(
-        records=records,
-        summary={
-            "http_status": response.status_code,
-            "records_count": len(records),
-            **payload_summary,
-        },
-        response_hash=response_hash,
+        content_length = _parse_content_length_header(response.headers.get("Content-Length"))
+        if content_length is not None and content_length > max_response_bytes:
+            raise WorkerExecutionError(
+                category="response_too_large",
+                message="Remote API response exceeded the configured size limit.",
+                retryable=False,
+            )
+
+        content_type = str(response.headers.get("Content-Type") or "").lower()
+        if "application/json" not in content_type:
+            raise WorkerExecutionError(
+                category="invalid_response_content_type",
+                message="Remote API response must be JSON.",
+                retryable=False,
+                details={"content_type": content_type},
+            )
+
+        response_bytes = _read_bounded_response_bytes(
+            response=response,
+            max_response_bytes=max_response_bytes,
+        )
+        try:
+            payload = json.loads(response_bytes)
+        except json.JSONDecodeError as exc:
+            raise WorkerExecutionError(
+                category="invalid_response_json",
+                message="Remote API response could not be parsed as JSON.",
+                retryable=False,
+            ) from exc
+
+        response_hash = sha256(response_bytes).hexdigest()
+        return _JsonRequestResult(
+            payload=payload,
+            status_code=response.status_code,
+            response_hash=response_hash,
+        )
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+
+def _execute_page_number_paginated_request(
+    *,
+    method: str,
+    step_key: str,
+    base_url: str,
+    path: str,
+    query_params: dict[str, Any],
+    body_json: dict[str, Any] | None,
+    auth_payload: dict[str, Any],
+    max_response_bytes: int,
+    checkpointing: dict[str, Any],
+    response_handling: dict[str, Any],
+    normalization: dict[str, Any],
+    page_param: str,
+    start_page: int,
+    max_pages: int,
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> _ConnectorStepExecutionResult:
+    """Execute one bounded page-number pagination loop."""
+    if not page_param:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker page-number pagination requires a page parameter name.",
+            retryable=False,
+        )
+    if start_page < 1 or max_pages < 1:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker page-number pagination requires start_page and max_pages >= 1.",
+            retryable=False,
+        )
+
+    combined_records: list[dict[str, Any]] = []
+    page_hashes: list[str] = []
+    pages_fetched = 0
+    last_http_status = 200
+    stopped_reason = "max_pages_reached"
+    normalized_query_params = _apply_checkpoint_query_params(
+        query_params=query_params,
+        checkpointing=checkpointing,
     )
+    checkpoint_summary: dict[str, Any] = {}
+
+    for page_offset in range(max_pages):
+        current_page = start_page + page_offset
+        page_query_params = {
+            **normalized_query_params,
+            page_param: current_page,
+        }
+        page_result = _execute_single_custom_api_request(
+            method=method,
+            step_key=step_key,
+            base_url=base_url,
+            path=path,
+            query_params=page_query_params,
+            body_json=body_json,
+            auth_payload=auth_payload,
+            max_response_bytes=max_response_bytes,
+            checkpointing=checkpointing,
+            response_handling=response_handling,
+            normalization=normalization,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+        checkpoint_summary = _merge_checkpoint_summary(
+            checkpoint_summary=checkpoint_summary,
+            page_summary=page_result.summary.get("checkpoint", {}) or {},
+        )
+        pages_fetched += 1
+        last_http_status = int(page_result.summary.get("http_status", 200) or 200)
+        page_hashes.append(page_result.response_hash)
+        combined_records.extend(page_result.records)
+        if not page_result.records:
+            stopped_reason = "empty_page"
+            break
+
+    return _ConnectorStepExecutionResult(
+        records=combined_records,
+        summary={
+            "http_status": last_http_status,
+            "records_count": len(combined_records),
+            **({"checkpoint": checkpoint_summary} if checkpoint_summary else {}),
+            "pagination": {
+                "mode": "page_number",
+                "page_param": page_param,
+                "start_page": start_page,
+                "max_pages": max_pages,
+                "pages_fetched": pages_fetched,
+                "stopped_reason": stopped_reason,
+            },
+        },
+        response_hash=_combine_response_hashes(page_hashes),
+    )
+
+
+def _execute_offset_limit_paginated_request(
+    *,
+    method: str,
+    step_key: str,
+    base_url: str,
+    path: str,
+    query_params: dict[str, Any],
+    body_json: dict[str, Any] | None,
+    auth_payload: dict[str, Any],
+    max_response_bytes: int,
+    checkpointing: dict[str, Any],
+    response_handling: dict[str, Any],
+    normalization: dict[str, Any],
+    offset_param: str,
+    limit_param: str,
+    start_offset: int,
+    page_size: int,
+    max_pages: int,
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> _ConnectorStepExecutionResult:
+    """Execute one bounded offset-limit pagination loop."""
+    if not offset_param:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker offset-limit pagination requires an offset parameter name.",
+            retryable=False,
+        )
+    if not limit_param:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker offset-limit pagination requires a limit parameter name.",
+            retryable=False,
+        )
+    if start_offset < 0 or page_size < 1 or max_pages < 1:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker offset-limit pagination requires start_offset >= 0 and page_size/max_pages >= 1.",
+            retryable=False,
+        )
+
+    combined_records: list[dict[str, Any]] = []
+    page_hashes: list[str] = []
+    pages_fetched = 0
+    last_http_status = 200
+    stopped_reason = "max_pages_reached"
+    normalized_query_params = _apply_checkpoint_query_params(
+        query_params=query_params,
+        checkpointing=checkpointing,
+    )
+    checkpoint_summary: dict[str, Any] = {}
+
+    for page_offset in range(max_pages):
+        current_offset = start_offset + (page_offset * page_size)
+        page_query_params = {
+            **normalized_query_params,
+            offset_param: current_offset,
+            limit_param: page_size,
+        }
+        page_result = _execute_single_custom_api_request(
+            method=method,
+            step_key=step_key,
+            base_url=base_url,
+            path=path,
+            query_params=page_query_params,
+            body_json=body_json,
+            auth_payload=auth_payload,
+            max_response_bytes=max_response_bytes,
+            checkpointing=checkpointing,
+            response_handling=response_handling,
+            normalization=normalization,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+        checkpoint_summary = _merge_checkpoint_summary(
+            checkpoint_summary=checkpoint_summary,
+            page_summary=page_result.summary.get("checkpoint", {}) or {},
+        )
+        page_record_count = len(page_result.records)
+        pages_fetched += 1
+        last_http_status = int(page_result.summary.get("http_status", 200) or 200)
+        page_hashes.append(page_result.response_hash)
+        combined_records.extend(page_result.records)
+        if page_record_count == 0:
+            stopped_reason = "empty_page"
+            break
+        if page_record_count < page_size:
+            stopped_reason = "short_page"
+            break
+
+    return _ConnectorStepExecutionResult(
+        records=combined_records,
+        summary={
+            "http_status": last_http_status,
+            "records_count": len(combined_records),
+            **({"checkpoint": checkpoint_summary} if checkpoint_summary else {}),
+            "pagination": {
+                "mode": "offset_limit",
+                "offset_param": offset_param,
+                "limit_param": limit_param,
+                "start_offset": start_offset,
+                "page_size": page_size,
+                "max_pages": max_pages,
+                "pages_fetched": pages_fetched,
+                "stopped_reason": stopped_reason,
+            },
+        },
+        response_hash=_combine_response_hashes(page_hashes),
+    )
+
+
+def _execute_cursor_token_paginated_request(
+    *,
+    method: str,
+    step_key: str,
+    base_url: str,
+    path: str,
+    query_params: dict[str, Any],
+    body_json: dict[str, Any] | None,
+    auth_payload: dict[str, Any],
+    max_response_bytes: int,
+    checkpointing: dict[str, Any],
+    response_handling: dict[str, Any],
+    normalization: dict[str, Any],
+    cursor_param: str,
+    next_cursor_path: str,
+    page_size_param: str,
+    page_size: int | None,
+    max_pages: int,
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> _ConnectorStepExecutionResult:
+    """Execute one bounded cursor-token pagination loop."""
+    if not cursor_param:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker cursor-token pagination requires a cursor parameter name.",
+            retryable=False,
+        )
+    if not next_cursor_path:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker cursor-token pagination requires a next-cursor response path.",
+            retryable=False,
+        )
+    if page_size is not None and (not page_size_param or page_size < 1):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker cursor-token pagination requires page_size_param and page_size >= 1 when page size is configured.",
+            retryable=False,
+        )
+    if max_pages < 1:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker cursor-token pagination requires max_pages >= 1.",
+            retryable=False,
+        )
+
+    combined_records: list[dict[str, Any]] = []
+    page_hashes: list[str] = []
+    seen_cursor_tokens: set[str] = set()
+    pages_fetched = 0
+    last_http_status = 200
+    stopped_reason = "max_pages_reached"
+    normalized_query_params = _apply_checkpoint_query_params(
+        query_params=query_params,
+        checkpointing=checkpointing,
+    )
+    current_cursor = normalized_query_params.get(cursor_param)
+    checkpoint_summary = _build_checkpoint_summary(
+        payload={},
+        checkpointing=checkpointing,
+        step_key=step_key,
+    ).get("checkpoint", {})
+    if current_cursor not in ("", None):
+        seen_cursor_tokens.add(str(current_cursor))
+
+    for _page_index in range(max_pages):
+        page_query_params = dict(normalized_query_params)
+        if page_size_param and page_size is not None:
+            page_query_params[page_size_param] = page_size
+        if current_cursor not in ("", None):
+            page_query_params[cursor_param] = current_cursor
+        else:
+            page_query_params.pop(cursor_param, None)
+
+        page_json_result = _perform_json_request(
+            method=method,
+            base_url=base_url,
+            path=path,
+            query_params=page_query_params,
+            body_json=body_json,
+            auth_payload=auth_payload,
+            max_response_bytes=max_response_bytes,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+        page_records, _ = _normalize_records(
+            page_json_result.payload,
+            response_handling=response_handling,
+            normalization=normalization,
+        )
+        checkpoint_summary = _merge_checkpoint_summary(
+            checkpoint_summary=checkpoint_summary,
+            page_summary=_build_checkpoint_summary(
+                payload=page_json_result.payload,
+                checkpointing=checkpointing,
+                step_key=step_key,
+            ).get("checkpoint", {}),
+        )
+        pages_fetched += 1
+        last_http_status = page_json_result.status_code
+        page_hashes.append(page_json_result.response_hash)
+        combined_records.extend(page_records)
+        if not page_records:
+            stopped_reason = "empty_page"
+            break
+
+        next_cursor_value = _resolve_payload_reference(
+            payload=page_json_result.payload,
+            reference=next_cursor_path,
+        )
+        normalized_next_cursor = _normalize_cursor_token(
+            value=next_cursor_value,
+            next_cursor_path=next_cursor_path,
+        )
+        if normalized_next_cursor is _MISSING:
+            stopped_reason = "missing_cursor"
+            break
+
+        next_cursor_key = str(normalized_next_cursor)
+        if next_cursor_key in seen_cursor_tokens:
+            stopped_reason = "duplicate_cursor"
+            break
+        seen_cursor_tokens.add(next_cursor_key)
+        current_cursor = normalized_next_cursor
+
+    return _ConnectorStepExecutionResult(
+        records=combined_records,
+        summary={
+            "http_status": last_http_status,
+            "records_count": len(combined_records),
+            **({"checkpoint": checkpoint_summary} if checkpoint_summary else {}),
+            "pagination": {
+                "mode": "cursor_token",
+                "cursor_param": cursor_param,
+                "next_cursor_path": next_cursor_path,
+                "page_size_param": page_size_param,
+                "page_size": page_size,
+                "max_pages": max_pages,
+                "pages_fetched": pages_fetched,
+                "stopped_reason": stopped_reason,
+            },
+        },
+        response_hash=_combine_response_hashes(page_hashes),
+    )
+
+
+def _execute_next_link_paginated_request(
+    *,
+    method: str,
+    step_key: str,
+    base_url: str,
+    path: str,
+    query_params: dict[str, Any],
+    body_json: dict[str, Any] | None,
+    auth_payload: dict[str, Any],
+    max_response_bytes: int,
+    checkpointing: dict[str, Any],
+    response_handling: dict[str, Any],
+    normalization: dict[str, Any],
+    next_link_path: str,
+    max_pages: int,
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> _ConnectorStepExecutionResult:
+    """Execute one bounded next-link pagination loop."""
+    if method.upper() != "GET":
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker next-link pagination is supported for GET requests only.",
+            retryable=False,
+        )
+    if not next_link_path:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker next-link pagination requires a next-link response path.",
+            retryable=False,
+        )
+    if max_pages < 1:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker next-link pagination requires max_pages >= 1.",
+            retryable=False,
+        )
+
+    combined_records: list[dict[str, Any]] = []
+    page_hashes: list[str] = []
+    seen_request_urls: set[str] = set()
+    pages_fetched = 0
+    last_http_status = 200
+    stopped_reason = "max_pages_reached"
+    current_request_url = _build_request_url(base_url=base_url, path=path)
+    current_query_params: dict[str, Any] | None = _apply_checkpoint_query_params(
+        query_params=query_params,
+        checkpointing=checkpointing,
+    )
+    checkpoint_summary = _build_checkpoint_summary(
+        payload={},
+        checkpointing=checkpointing,
+        step_key=step_key,
+    ).get("checkpoint", {})
+    seen_request_urls.add(
+        _build_effective_request_url(
+            request_url=current_request_url,
+            query_params=current_query_params,
+        )
+    )
+
+    for _page_index in range(max_pages):
+        page_json_result = _perform_json_request_to_url(
+            method=method,
+            request_url=current_request_url,
+            query_params=current_query_params,
+            body_json=body_json,
+            auth_payload=auth_payload,
+            max_response_bytes=max_response_bytes,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+        page_records, _ = _normalize_records(
+            page_json_result.payload,
+            response_handling=response_handling,
+            normalization=normalization,
+        )
+        checkpoint_summary = _merge_checkpoint_summary(
+            checkpoint_summary=checkpoint_summary,
+            page_summary=_build_checkpoint_summary(
+                payload=page_json_result.payload,
+                checkpointing=checkpointing,
+                step_key=step_key,
+            ).get("checkpoint", {}),
+        )
+        pages_fetched += 1
+        last_http_status = page_json_result.status_code
+        page_hashes.append(page_json_result.response_hash)
+        combined_records.extend(page_records)
+        if not page_records:
+            stopped_reason = "empty_page"
+            break
+
+        next_link_value = _resolve_payload_reference(
+            payload=page_json_result.payload,
+            reference=next_link_path,
+        )
+        normalized_next_link = _normalize_next_link(
+            value=next_link_value,
+            next_link_path=next_link_path,
+        )
+        if normalized_next_link is _MISSING:
+            stopped_reason = "missing_next_link"
+            break
+
+        next_request_url = _resolve_next_link_request_url(
+            connector_base_url=base_url,
+            current_request_url=current_request_url,
+            next_link=str(normalized_next_link),
+            next_link_path=next_link_path,
+        )
+        if next_request_url in seen_request_urls:
+            stopped_reason = "duplicate_next_link"
+            break
+        seen_request_urls.add(next_request_url)
+        current_request_url = next_request_url
+        current_query_params = None
+
+    return _ConnectorStepExecutionResult(
+        records=combined_records,
+        summary={
+            "http_status": last_http_status,
+            "records_count": len(combined_records),
+            **({"checkpoint": checkpoint_summary} if checkpoint_summary else {}),
+            "pagination": {
+                "mode": "next_link",
+                "next_link_path": next_link_path,
+                "max_pages": max_pages,
+                "pages_fetched": pages_fetched,
+                "stopped_reason": stopped_reason,
+            },
+        },
+        response_hash=_combine_response_hashes(page_hashes),
+    )
+
+
+def _combine_response_hashes(response_hashes: list[str]) -> str:
+    """Combine per-page response hashes into one deterministic digest."""
+    digest = sha256()
+    for response_hash in response_hashes:
+        digest.update(str(response_hash).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _normalize_checkpointing_config(
+    *,
+    checkpointing: dict[str, Any] | None,
+    method: str,
+    step_key: str,
+) -> dict[str, Any]:
+    """Validate one bounded checkpointing configuration for one step."""
+    normalized_checkpointing = checkpointing or {}
+    if not isinstance(normalized_checkpointing, dict):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker checkpointing configuration must be a JSON object.",
+            retryable=False,
+        )
+
+    checkpoint_mode = str(normalized_checkpointing.get("mode") or "").strip()
+    if not checkpoint_mode:
+        return {}
+    if checkpoint_mode != "query_param_value":
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker checkpointing mode is not supported.",
+            retryable=False,
+            details={"mode": checkpoint_mode},
+        )
+    if method.upper() != "GET":
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker checkpoint query-param sync is supported for GET requests only.",
+            retryable=False,
+        )
+
+    request_param = str(normalized_checkpointing.get("request_param") or "").strip()
+    response_path = str(normalized_checkpointing.get("response_path") or "").strip()
+    if not request_param or not response_path:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker checkpointing requires request_param and response_path.",
+            retryable=False,
+        )
+
+    current_value = _normalize_checkpoint_value(
+        value=normalized_checkpointing.get("current_value"),
+        details_key="current_value",
+    )
+    return {
+        "mode": "query_param_value",
+        "step_key": str(step_key or "").strip(),
+        "request_param": request_param,
+        "response_path": response_path,
+        "current_value": current_value if current_value is not _MISSING else "",
+    }
+
+
+def _apply_checkpoint_query_params(
+    *,
+    query_params: dict[str, Any],
+    checkpointing: dict[str, Any],
+) -> dict[str, Any]:
+    """Return request query params with one current checkpoint value injected."""
+    normalized_query_params = dict(query_params or {})
+    if not checkpointing:
+        return normalized_query_params
+    current_value = checkpointing.get("current_value")
+    if current_value in ("", None):
+        return normalized_query_params
+    normalized_query_params[str(checkpointing.get("request_param") or "")] = current_value
+    return normalized_query_params
+
+
+def _build_checkpoint_summary(
+    *,
+    payload: Any,
+    checkpointing: dict[str, Any],
+    step_key: str,
+) -> dict[str, Any]:
+    """Return one bounded checkpoint summary for a response payload."""
+    if not checkpointing:
+        return {}
+    checkpoint_summary = {
+        "mode": "query_param_value",
+        "step_key": str(step_key or checkpointing.get("step_key") or "").strip(),
+        "request_param": str(checkpointing.get("request_param") or "").strip(),
+        "response_path": str(checkpointing.get("response_path") or "").strip(),
+        "applied": checkpointing.get("current_value") not in ("", None),
+    }
+    current_value = checkpointing.get("current_value")
+    if current_value not in ("", None):
+        checkpoint_summary["current_value"] = str(current_value)
+
+    if payload in ({}, None):
+        return {"checkpoint": checkpoint_summary}
+
+    checkpoint_value = _resolve_payload_reference(
+        payload=payload,
+        reference=str(checkpointing.get("response_path") or "").strip(),
+    )
+    normalized_next_value = _normalize_checkpoint_value(
+        value=checkpoint_value,
+        details_key="response_path",
+    )
+    if normalized_next_value is not _MISSING:
+        checkpoint_summary["next_value"] = str(normalized_next_value)
+    return {"checkpoint": checkpoint_summary}
+
+
+def _merge_checkpoint_summary(
+    *,
+    checkpoint_summary: dict[str, Any],
+    page_summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge one per-page checkpoint summary into one step summary."""
+    if not page_summary:
+        return checkpoint_summary
+    if not checkpoint_summary:
+        return dict(page_summary)
+    merged_summary = dict(checkpoint_summary)
+    for key, value in page_summary.items():
+        if key == "next_value" and value in ("", None):
+            continue
+        merged_summary[key] = value
+    return merged_summary
+
+
+def _normalize_checkpoint_value(*, value: Any, details_key: str) -> str | object:
+    """Normalize one checkpoint value into a string-safe scalar."""
+    if value is _MISSING or value in ("", None):
+        return _MISSING
+    if isinstance(value, bool):
+        raise WorkerExecutionError(
+            category="invalid_response_shape",
+            message="Remote API checkpoint values must be strings or numbers.",
+            retryable=False,
+            details={details_key: value},
+        )
+    if isinstance(value, (str, int, float)):
+        normalized_value = str(value).strip()
+        return normalized_value or _MISSING
+    raise WorkerExecutionError(
+        category="invalid_response_shape",
+        message="Remote API checkpoint values must be strings or numbers.",
+        retryable=False,
+        details={details_key: value},
+    )
+
+
+def _build_effective_request_url(
+    *,
+    request_url: str,
+    query_params: dict[str, Any] | None,
+) -> str:
+    """Return one fully prepared request URL including query parameters."""
+    prepared_request = requests.Request(
+        method="GET",
+        url=request_url,
+        params=query_params,
+    ).prepare()
+    return str(prepared_request.url)
+
+
+def _normalize_cursor_token(*, value: Any, next_cursor_path: str) -> Any:
+    """Normalize one extracted cursor token into a request-safe scalar."""
+    if value is _MISSING or value in ("", None):
+        return _MISSING
+    if isinstance(value, bool):
+        raise WorkerExecutionError(
+            category="invalid_response_shape",
+            message="Remote API cursor token must be a string or number.",
+            retryable=False,
+            details={"next_cursor_path": next_cursor_path},
+        )
+    if isinstance(value, (str, int, float)):
+        return value
+    raise WorkerExecutionError(
+        category="invalid_response_shape",
+        message="Remote API cursor token must be a string or number.",
+        retryable=False,
+        details={"next_cursor_path": next_cursor_path},
+    )
+
+
+def _normalize_next_link(*, value: Any, next_link_path: str) -> str | object:
+    """Normalize one extracted next-link value into a URL string."""
+    if value is _MISSING:
+        return _MISSING
+    if value in ("", None):
+        return _MISSING
+    if not isinstance(value, str):
+        raise WorkerExecutionError(
+            category="invalid_response_shape",
+            message="Remote API next-link value must be a string.",
+            retryable=False,
+            details={"next_link_path": next_link_path},
+        )
+    normalized_value = value.strip()
+    if not normalized_value:
+        return _MISSING
+    return normalized_value
+
+
+def _resolve_next_link_request_url(
+    *,
+    connector_base_url: str,
+    current_request_url: str,
+    next_link: str,
+    next_link_path: str,
+) -> str:
+    """Resolve one next-link value into an absolute same-origin request URL."""
+    candidate_url = urljoin(current_request_url, next_link)
+    _validate_destination_url(candidate_url)
+    if _extract_origin(candidate_url) != _extract_origin(connector_base_url):
+        raise WorkerExecutionError(
+            category="invalid_response_shape",
+            message="Remote API next-link URL must stay on the configured connector origin.",
+            retryable=False,
+            details={"next_link_path": next_link_path},
+        )
+    return candidate_url
+
+
+def _extract_origin(request_url: str) -> tuple[str, str, int]:
+    """Return one normalized `(scheme, host, port)` tuple for a URL."""
+    parsed = urlparse(request_url)
+    scheme = str(parsed.scheme or "").strip().lower()
+    host = str(parsed.hostname or "").strip().lower()
+    if scheme == "https":
+        default_port = 443
+    elif scheme == "http":
+        default_port = 80
+    else:
+        default_port = -1
+    return scheme, host, parsed.port or default_port
 
 
 def _parse_content_length_header(content_length: Any) -> int | None:
@@ -342,6 +1470,26 @@ def _parse_content_length_header(content_length: Any) -> int | None:
             details={"header": "Content-Length"},
         )
     return parsed_length
+
+
+def _read_bounded_response_bytes(
+    *,
+    response: requests.Response,
+    max_response_bytes: int,
+) -> bytes:
+    """Read one streamed response body without exceeding the configured byte cap."""
+    response_bytes = bytearray()
+    for chunk in response.iter_content(chunk_size=65536):
+        if not chunk:
+            continue
+        response_bytes.extend(chunk)
+        if len(response_bytes) > max_response_bytes:
+            raise WorkerExecutionError(
+                category="response_too_large",
+                message="Remote API response exceeded the configured size limit.",
+                retryable=False,
+            )
+    return bytes(response_bytes)
 
 
 def _raise_for_error_response(response: requests.Response) -> None:
@@ -382,6 +1530,25 @@ def _raise_for_error_response(response: requests.Response) -> None:
             message=f"Remote API returned HTTP {response.status_code}.",
             retryable=False,
         )
+
+
+def _normalize_request_path(path: Any) -> str:
+    """Require connector request paths to stay relative to the configured origin."""
+    normalized_path = str(path or "").strip()
+    if not normalized_path.startswith("/"):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker source path must begin with '/'.",
+            retryable=False,
+        )
+    parsed_path = urlparse(normalized_path)
+    if parsed_path.scheme or parsed_path.netloc or parsed_path.username or parsed_path.password:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker source path must be a slash-prefixed relative path.",
+            retryable=False,
+        )
+    return normalized_path
 
 
 def _render_template_value(value: Any, *, context: dict[str, Any]) -> Any:
@@ -464,11 +1631,51 @@ def _build_auth_headers(auth_payload: dict[str, Any]) -> dict[str, str]:
             "Accept": "application/json",
             header_name: secret_value,
         }
+    if auth_mode == "api_key_query":
+        return {"Accept": "application/json"}
+    if auth_mode == "basic_auth":
+        username = str(auth_payload.get("username") or "").strip()
+        if not username:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Basic auth requires a username.",
+                retryable=False,
+            )
+        password = _resolve_auth_secret_value(auth_payload)
+        credentials = base64.b64encode(
+            f"{username}:{password}".encode("utf-8")
+        ).decode("ascii")
+        return {
+            "Accept": "application/json",
+            "Authorization": f"Basic {credentials}",
+        }
     raise WorkerExecutionError(
         category="unsupported_auth_mode",
         message="The worker runtime does not support this auth mode.",
         retryable=False,
     )
+
+
+def _apply_auth_query_params(
+    *,
+    query_params: dict[str, Any] | None,
+    auth_payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return request query params with any auth query parameter applied."""
+    auth_mode = str(auth_payload.get("mode") or "").strip()
+    normalized_query_params = dict(query_params or {})
+    if auth_mode != "api_key_query":
+        return normalized_query_params if normalized_query_params else query_params
+
+    query_param_name = str(auth_payload.get("query_param_name") or "").strip()
+    if not query_param_name:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="API key query auth requires a query parameter name.",
+            retryable=False,
+        )
+    normalized_query_params[query_param_name] = _resolve_auth_secret_value(auth_payload)
+    return normalized_query_params
 
 
 def _resolve_auth_secret_value(auth_payload: dict[str, Any]) -> str:
@@ -582,8 +1789,55 @@ def _validate_public_ip(ip_address: ipaddress.IPv4Address | ipaddress.IPv6Addres
         )
 
 
-def _normalize_records(payload: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _normalize_records(
+    payload: Any,
+    *,
+    response_handling: dict[str, Any] | None = None,
+    normalization: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Normalize a JSON response into the current core `output.records` contract."""
+    normalized_response_handling = response_handling or {}
+    if not isinstance(normalized_response_handling, dict):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker response handling must be a JSON object.",
+            retryable=False,
+        )
+
+    records_path = str(normalized_response_handling.get("records_path") or "").strip()
+    if records_path:
+        extracted_payload = _resolve_payload_reference(payload=payload, reference=records_path)
+        if extracted_payload is _MISSING:
+            raise WorkerExecutionError(
+                category="invalid_response_shape",
+                message="Remote API response did not match the configured records path.",
+                retryable=False,
+                details={"records_path": records_path},
+            )
+        normalized_records, summary = _normalize_extracted_payload(extracted_payload)
+        normalized_records, normalization_summary = _apply_normalization(
+            normalized_records,
+            normalization=normalization,
+        )
+        return normalized_records, {
+            **summary,
+            **normalization_summary,
+            "records_path": records_path,
+        }
+
+    normalized_records, summary = _normalize_extracted_payload(payload)
+    normalized_records, normalization_summary = _apply_normalization(
+        normalized_records,
+        normalization=normalization,
+    )
+    return normalized_records, {
+        **summary,
+        **normalization_summary,
+    }
+
+
+def _normalize_extracted_payload(payload: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Normalize one extracted response payload into routable records."""
     if isinstance(payload, dict):
         records = payload.get("records")
         if isinstance(records, list):
@@ -607,3 +1861,361 @@ def _normalize_record(record: Any) -> dict[str, Any]:
     if isinstance(record, dict):
         return record
     return {"value": record}
+
+
+def _apply_normalization(
+    records: list[dict[str, Any]],
+    *,
+    normalization: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Apply one bounded normalization contract to extracted records."""
+    normalized_config = normalization or {}
+    if not isinstance(normalized_config, dict):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization configuration must be a JSON object.",
+            retryable=False,
+        )
+
+    normalization_mode = str(
+        normalized_config.get("mode") or "records_contract_v1"
+    ).strip()
+    if normalization_mode != "records_contract_v1":
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization mode is not supported.",
+            retryable=False,
+            details={"mode": normalization_mode},
+        )
+
+    field_coercions = normalized_config.get("field_coercions", []) or []
+    field_mappings = normalized_config.get("field_mappings", []) or []
+    if not isinstance(field_mappings, list):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization field mappings must be a JSON array.",
+            retryable=False,
+        )
+    if not isinstance(field_coercions, list):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization field coercions must be a JSON array.",
+            retryable=False,
+        )
+    if not field_mappings and not field_coercions:
+        return records, {"normalization_mode": normalization_mode}
+
+    normalized_records = [dict(record) for record in records]
+    field_mapping_applied_count = 0
+    for mapping in field_mappings:
+        if not isinstance(mapping, dict):
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker normalization field mappings must use JSON objects.",
+                retryable=False,
+            )
+        output_field = str(mapping.get("output_field") or "").strip()
+        source_path = str(mapping.get("source_path") or "").strip()
+        has_constant_value = "constant_value" in mapping
+        if not output_field:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker normalization field mappings require an output field.",
+                retryable=False,
+            )
+        if bool(source_path) == bool(has_constant_value):
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker normalization field mappings require exactly one of source_path or constant_value.",
+                retryable=False,
+            )
+
+        for record in normalized_records:
+            mapped_value = mapping.get("constant_value", _MISSING)
+            if source_path:
+                mapped_value = _resolve_payload_reference(
+                    payload=record,
+                    reference=source_path,
+                )
+                if mapped_value is _MISSING:
+                    raise WorkerExecutionError(
+                        category="invalid_response_shape",
+                        message="Remote API response did not match the configured normalization source path.",
+                        retryable=False,
+                        details={"source_path": source_path},
+                    )
+            _set_payload_reference(
+                payload=record,
+                reference=output_field,
+                value=mapped_value,
+            )
+            field_mapping_applied_count += 1
+
+    applied_count = 0
+    for coercion in field_coercions:
+        if not isinstance(coercion, dict):
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker normalization field coercions must use JSON objects.",
+                retryable=False,
+            )
+        field_reference = str(coercion.get("field") or "").strip()
+        coercion_target = str(coercion.get("coerce_to") or "").strip().lower()
+        if not field_reference:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker normalization field coercions require a field reference.",
+                retryable=False,
+            )
+        if not coercion_target:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker normalization field coercions require a target type.",
+                retryable=False,
+            )
+
+        for record in normalized_records:
+            current_value = _resolve_payload_reference(
+                payload=record,
+                reference=field_reference,
+            )
+            if current_value is _MISSING:
+                continue
+            coerced_value = _coerce_normalized_value(
+                value=current_value,
+                coerce_to=coercion_target,
+                field_reference=field_reference,
+            )
+            if _assign_payload_reference(
+                payload=record,
+                reference=field_reference,
+                value=coerced_value,
+            ):
+                applied_count += 1
+
+    return normalized_records, {
+        "normalization_mode": normalization_mode,
+        "field_mappings_count": len(field_mappings),
+        "field_mappings_applied": field_mapping_applied_count,
+        "field_coercions_count": len(field_coercions),
+        "field_coercions_applied": applied_count,
+    }
+
+
+def _coerce_normalized_value(
+    *,
+    value: Any,
+    coerce_to: str,
+    field_reference: str,
+) -> Any:
+    """Coerce one extracted value to the configured target type."""
+    if coerce_to == "integer":
+        coerced_value = _coerce_integer(value)
+    elif coerce_to == "number":
+        coerced_value = _coerce_number(value)
+    elif coerce_to == "boolean":
+        coerced_value = _coerce_boolean(value)
+    elif coerce_to == "string":
+        coerced_value = _coerce_string(value)
+    elif coerce_to == "string_list":
+        coerced_value = _coerce_string_list(value)
+    else:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization coercion target is not supported.",
+            retryable=False,
+            details={"coerce_to": coerce_to},
+        )
+    if coerced_value is _MISSING:
+        raise WorkerExecutionError(
+            category="invalid_response_shape",
+            message="Remote API response could not be coerced to the configured field type.",
+            retryable=False,
+            details={
+                "field": field_reference,
+                "coerce_to": coerce_to,
+            },
+        )
+    return coerced_value
+
+
+def _coerce_integer(value: Any) -> int | object:
+    """Coerce one value to an integer."""
+    if isinstance(value, bool):
+        return _MISSING
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else _MISSING
+    if isinstance(value, str):
+        normalized_value = value.strip()
+        if not normalized_value:
+            return _MISSING
+        try:
+            parsed_value = int(normalized_value)
+        except ValueError:
+            return _MISSING
+        return parsed_value
+    return _MISSING
+
+
+def _coerce_number(value: Any) -> int | float | object:
+    """Coerce one value to a numeric type."""
+    if isinstance(value, bool):
+        return _MISSING
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        normalized_value = value.strip()
+        if not normalized_value:
+            return _MISSING
+        try:
+            parsed_int = int(normalized_value)
+        except ValueError:
+            try:
+                return float(normalized_value)
+            except ValueError:
+                return _MISSING
+        return parsed_int
+    return _MISSING
+
+
+def _coerce_boolean(value: Any) -> bool | object:
+    """Coerce one value to a boolean."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in {0, 1}:
+            return bool(value)
+        return _MISSING
+    if isinstance(value, float):
+        if value in {0.0, 1.0}:
+            return bool(int(value))
+        return _MISSING
+    if isinstance(value, str):
+        normalized_value = value.strip().lower()
+        if normalized_value in {"true", "1", "yes", "y", "on"}:
+            return True
+        if normalized_value in {"false", "0", "no", "n", "off"}:
+            return False
+        return _MISSING
+    return _MISSING
+
+
+def _coerce_string(value: Any) -> str:
+    """Coerce one value to a string."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list)):
+        return json.dumps(value)
+    return str(value)
+
+
+def _coerce_string_list(value: Any) -> list[str] | object:
+    """Coerce one value to a list of strings."""
+    if isinstance(value, str):
+        return [segment.strip() for segment in value.split(",") if segment.strip()]
+    if isinstance(value, list):
+        return [_coerce_string(item) for item in value]
+    if value in (None, ""):
+        return []
+    if isinstance(value, (dict, tuple, set)):
+        return _MISSING
+    return [_coerce_string(value)]
+
+
+def _assign_payload_reference(*, payload: Any, reference: str, value: Any) -> bool:
+    """Assign one dotted payload reference when the target path exists."""
+    segments = [part for part in str(reference or "").strip().split(".") if part]
+    if not segments:
+        return False
+
+    current: Any = payload
+    for segment in segments[:-1]:
+        if isinstance(current, dict):
+            if segment not in current:
+                return False
+            current = current[segment]
+            continue
+        if isinstance(current, list) and segment.isdigit():
+            index = int(segment)
+            if index >= len(current):
+                return False
+            current = current[index]
+            continue
+        return False
+
+    final_segment = segments[-1]
+    if isinstance(current, dict):
+        if final_segment not in current:
+            return False
+        current[final_segment] = value
+        return True
+    if isinstance(current, list) and final_segment.isdigit():
+        index = int(final_segment)
+        if index >= len(current):
+            return False
+        current[index] = value
+        return True
+    return False
+
+
+def _set_payload_reference(*, payload: Any, reference: str, value: Any) -> None:
+    """Assign one dotted payload reference, creating nested object paths as needed."""
+    segments = [part for part in str(reference or "").strip().split(".") if part]
+    if not segments:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization output fields must not be empty.",
+            retryable=False,
+        )
+
+    current: Any = payload
+    for segment in segments[:-1]:
+        if not isinstance(current, dict):
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker normalization output fields must target object paths only.",
+                retryable=False,
+                details={"output_field": reference},
+            )
+        nested_value = current.get(segment)
+        if nested_value is None:
+            nested_value = {}
+            current[segment] = nested_value
+        elif not isinstance(nested_value, dict):
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker normalization output fields must target object paths only.",
+                retryable=False,
+                details={"output_field": reference},
+            )
+        current = nested_value
+
+    if not isinstance(current, dict):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization output fields must target object paths only.",
+            retryable=False,
+            details={"output_field": reference},
+        )
+    current[segments[-1]] = value
+
+
+def _resolve_payload_reference(*, payload: Any, reference: str) -> Any:
+    """Resolve one dotted response path from the source payload."""
+    current: Any = payload
+    for segment in [part for part in str(reference or "").strip().split(".") if part]:
+        if isinstance(current, dict):
+            if segment not in current:
+                return _MISSING
+            current = current[segment]
+            continue
+        if isinstance(current, list) and segment.isdigit():
+            index = int(segment)
+            if index >= len(current):
+                return _MISSING
+            current = current[index]
+            continue
+        return _MISSING
+    return current

@@ -67,6 +67,28 @@ def summarize_auth_payload(auth_payload: dict[str, Any]) -> dict[str, Any]:
         if auth_payload.get("api_key"):
             summary["api_key"] = REDACTED_VALUE
         return summary
+    if auth_mode == "api_key_query":
+        summary = {
+            "mode": "api_key_query",
+            "secret_backend": auth_payload.get("secret_backend", ""),
+            "reference_key": auth_payload.get("reference_key")
+            or auth_payload.get("env_var", ""),
+            "query_param_name": auth_payload.get("query_param_name", ""),
+        }
+        if auth_payload.get("api_key"):
+            summary["api_key"] = REDACTED_VALUE
+        return summary
+    if auth_mode == "basic_auth":
+        summary = {
+            "mode": "basic_auth",
+            "secret_backend": auth_payload.get("secret_backend", ""),
+            "reference_key": auth_payload.get("reference_key")
+            or auth_payload.get("env_var", ""),
+            "username": auth_payload.get("username", ""),
+        }
+        if auth_payload.get("password"):
+            summary["password"] = REDACTED_VALUE
+        return summary
     return {"mode": auth_mode or "unknown"}
 
 

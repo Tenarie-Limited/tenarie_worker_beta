@@ -73,3 +73,40 @@ class TenarieCoreClientTests(TestCase):
             session.calls[0]["headers"]["Authorization"],
             "Bearer worker-token",
         )
+
+    def test_claim_preview_runs_uses_expected_path(self):
+        session = _FakeSession(
+            {
+                "preview_runs": [
+                    {
+                        "preview_run_id": "preview-1",
+                        "workflow_id": "workflow-1",
+                        "scope_type": "tenant_global",
+                        "source_stream": "custom_api",
+                        "source_action": "get",
+                        "capability_key": "custom_api:get_json",
+                    }
+                ]
+            }
+        )
+        client = TenarieCoreClient(
+            base_url="https://tenant.example.com",
+            api_token="worker-token",
+            session=session,
+        )
+
+        preview_runs = client.claim_preview_runs(
+            worker_id="worker-1",
+            capability_keys=["custom_api:get_json"],
+            max_runs=5,
+        )
+
+        self.assertEqual(len(preview_runs), 1)
+        self.assertEqual(
+            session.calls[0]["url"],
+            "https://tenant.example.com/api/v1/workflows/preview-runs/claim/",
+        )
+        self.assertEqual(
+            preview_runs[0].preview_run_id,
+            "preview-1",
+        )

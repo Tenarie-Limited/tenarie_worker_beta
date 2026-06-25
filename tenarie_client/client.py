@@ -39,6 +39,34 @@ class ClaimedConnectorJobSummary:
         )
 
 
+@dataclass(frozen=True)
+class ClaimedWorkflowPreviewRunSummary:
+    """Minimal claimed preview-run payload returned by the Tenarie Core API."""
+
+    preview_run_id: str
+    workflow_id: str
+    scope_type: str
+    source_stream: str
+    source_action: str
+    capability_key: str
+
+    def to_payload(self) -> dict[str, str]:
+        """Serialize the claimed preview-run summary for Celery transport."""
+        return asdict(self)
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> "ClaimedWorkflowPreviewRunSummary":
+        """Rebuild one claimed preview-run summary from a JSON-safe payload."""
+        return cls(
+            preview_run_id=str(payload.get("preview_run_id") or ""),
+            workflow_id=str(payload.get("workflow_id") or ""),
+            scope_type=str(payload.get("scope_type") or ""),
+            source_stream=str(payload.get("source_stream") or ""),
+            source_action=str(payload.get("source_action") or ""),
+            capability_key=str(payload.get("capability_key") or ""),
+        )
+
+
 class TenarieCoreClient:
     """Small HTTP client for connector worker orchestration endpoints."""
 
@@ -102,6 +130,49 @@ class TenarieCoreClient:
             raise ValueError("Connector job config response must be a JSON object.")
         return payload
 
+    def claim_preview_runs(
+        self,
+        *,
+        worker_id: str,
+        capability_keys: list[str],
+        max_runs: int,
+    ) -> list[ClaimedWorkflowPreviewRunSummary]:
+        """Claim eligible preview runs for this worker."""
+        payload = self._request_json(
+            "post",
+            "/api/v1/workflows/preview-runs/claim/",
+            json={
+                "worker_id": worker_id,
+                "capability_keys": capability_keys,
+                "max_jobs": max_runs,
+            },
+        )
+        preview_runs = payload.get("preview_runs", []) if isinstance(payload, dict) else []
+        return [
+            ClaimedWorkflowPreviewRunSummary(
+                preview_run_id=str(preview_run.get("preview_run_id") or ""),
+                workflow_id=str(preview_run.get("workflow_id") or ""),
+                scope_type=str(preview_run.get("scope_type") or ""),
+                source_stream=str(preview_run.get("source_stream") or ""),
+                source_action=str(preview_run.get("source_action") or ""),
+                capability_key=str(preview_run.get("capability_key") or ""),
+            )
+            for preview_run in preview_runs
+        ]
+
+    def fetch_preview_run_config(
+        self, *, preview_run_id: str, worker_id: str
+    ) -> dict[str, Any]:
+        """Fetch the approved config payload for one claimed preview run."""
+        payload = self._request_json(
+            "get",
+            f"/api/v1/workflows/preview-runs/{preview_run_id}/config/",
+            params={"worker_id": worker_id},
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Workflow preview run config response must be a JSON object.")
+        return payload
+
     def send_heartbeat(
         self,
         *,
@@ -122,6 +193,28 @@ class TenarieCoreClient:
         )
         if not isinstance(payload, dict):
             raise ValueError("Heartbeat response must be a JSON object.")
+        return payload
+
+    def send_preview_heartbeat(
+        self,
+        *,
+        preview_run_id: str,
+        worker_id: str,
+        message: str,
+        metrics: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Submit a lightweight heartbeat for one claimed preview run."""
+        payload = self._request_json(
+            "post",
+            f"/api/v1/workflows/preview-runs/{preview_run_id}/heartbeat/",
+            json={
+                "worker_id": worker_id,
+                "message": message,
+                "metrics": metrics,
+            },
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Preview heartbeat response must be a JSON object.")
         return payload
 
     def submit_result(
@@ -148,6 +241,32 @@ class TenarieCoreClient:
         )
         if not isinstance(payload, dict):
             raise ValueError("Result response must be a JSON object.")
+        return payload
+
+    def submit_preview_result(
+        self,
+        *,
+        preview_run_id: str,
+        worker_id: str,
+        status: str,
+        output: dict[str, Any] | None = None,
+        evidence: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Submit one preview-run result payload back to core."""
+        payload = self._request_json(
+            "put",
+            f"/api/v1/workflows/preview-runs/{preview_run_id}/result/",
+            json={
+                "worker_id": worker_id,
+                "status": status,
+                "output": output or {},
+                "evidence": evidence or {},
+                "error": error or {},
+            },
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Preview result response must be a JSON object.")
         return payload
 
     def _request_json(
