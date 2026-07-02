@@ -1,12 +1,16 @@
-"""HTTP client for the worker-facing Tenarie Core API contract."""
+"""HTTP client for the worker-facing Tenarie Core API contract.
+
+The client keeps the worker's control-plane HTTP behavior explicit and small:
+claim work, fetch config, send heartbeats, and submit results.
+"""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from typing import Any
-from urllib.parse import urlparse
 
 import requests
+from runtime.core_url_policy import validate_tenarie_core_base_url
 
 
 @dataclass(frozen=True)
@@ -68,25 +72,32 @@ class ClaimedWorkflowPreviewRunSummary:
 
 
 class TenarieCoreClient:
-    """Small HTTP client for connector worker orchestration endpoints."""
+    """Small HTTP client for connector worker orchestration endpoints.
+
+    The client validates the configured base URL up front so every later request
+    inherits the same transport guarantees.
+    """
 
     def __init__(
         self,
         *,
         base_url: str,
         api_token: str,
+        allow_insecure_http: bool = False,
+        allowed_insecure_hosts: list[str] | None = None,
         connect_timeout_seconds: int = 5,
         read_timeout_seconds: int = 30,
         session: requests.Session | None = None,
     ) -> None:
-        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.base_url = validate_tenarie_core_base_url(
+            base_url,
+            allow_insecure_http=allow_insecure_http,
+            allowed_insecure_hosts=allowed_insecure_hosts,
+        )
         self.api_token = str(api_token or "").strip()
         self.connect_timeout_seconds = int(connect_timeout_seconds)
         self.read_timeout_seconds = int(read_timeout_seconds)
         self.session = session or requests.Session()
-        parsed_base_url = urlparse(self.base_url)
-        if parsed_base_url.scheme != "https" or not parsed_base_url.netloc:
-            raise ValueError("Tenarie Core base URL must be one valid https:// URL.")
 
     def claim_jobs(
         self,

@@ -6,6 +6,11 @@ import socket
 from unittest import TestCase
 from unittest.mock import patch
 
+from connectors.constants import (
+    MAX_ITERATION_SOURCE_RECORDS_PER_STEP,
+    MAX_OAUTH_TOKEN_RESPONSE_BYTES,
+    MAX_OUTPUT_RECORDS_PER_STEP,
+)
 from connectors.custom_api import (
     WorkerExecutionError,
     execute_custom_api_execution_plan,
@@ -168,6 +173,90 @@ class CustomApiExecutionTests(TestCase):
 
         self.assertEqual(result.records[0]["title"], "Nested")
         self.assertEqual(result.summary["records_path"], "data.items")
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execute_custom_api_execution_plan_supports_child_record_expansion(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _FakeSession(
+            _FakeResponse(
+                json_payload={
+                    "firewalls": [
+                        {
+                            "id": "fw-1",
+                            "name": "Primary",
+                            "status": "active",
+                            "inbound_rules": [
+                                {"protocol": "tcp"},
+                                {"protocol": "udp"},
+                            ],
+                        }
+                    ]
+                },
+                content=(
+                    b'{"firewalls":[{"id":"fw-1","name":"Primary","status":"active",'
+                    b'"inbound_rules":[{"protocol":"tcp"},{"protocol":"udp"}]}]}'
+                ),
+            )
+        )
+
+        result = execute_custom_api_execution_plan(
+            {
+                "base_url": "https://api.example.com",
+                "auth": {"mode": "none"},
+                "execution_plan": {
+                    "contract_version": "generic_api.v1",
+                    "execution_mode": "single_request",
+                    "steps": [
+                        {
+                            "step_key": "get_1",
+                            "step_type": "connector_get",
+                            "request": {"path": "/firewalls", "query_params": {}},
+                            "limits": {
+                                "timeout_seconds": 30,
+                                "max_response_bytes": 4096,
+                            },
+                            "response_handling": {
+                                "records_path": "firewalls",
+                                "child_records_path": "inbound_rules",
+                                "preserved_parent_fields": ["id", "name", "status"],
+                            },
+                            "normalization": {
+                                "mode": "records_contract_v1",
+                                "field_mappings": [
+                                    {
+                                        "output_field": "firewall_id",
+                                        "source_path": "parent_context.id",
+                                    }
+                                ],
+                                "field_coercions": [],
+                            },
+                            "output_alias": "get_1",
+                        }
+                    ],
+                    "final_output_alias": "get_1",
+                    "normalization": {"mode": "records_contract_v1"},
+                },
+            },
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            session=session,
+        )
+
+        self.assertEqual(len(result.records), 2)
+        self.assertEqual(result.records[0]["protocol"], "tcp")
+        self.assertEqual(result.records[0]["firewall_id"], "fw-1")
+        self.assertEqual(
+            result.records[0]["parent_context"],
+            {"id": "fw-1", "name": "Primary", "status": "active"},
+        )
+        self.assertEqual(result.summary["child_records_path"], "inbound_rules")
+        self.assertEqual(result.summary["parent_records_count"], 1)
+        self.assertEqual(result.summary["child_records_count"], 2)
 
     def test_execute_custom_api_execution_plan_rejects_unknown_contract_version(self):
         with self.assertRaises(WorkerExecutionError) as exc:
@@ -1138,9 +1227,10 @@ class CustomApiExecutionTests(TestCase):
                 "request": {"path": "/findings", "query_params": {}},
                 "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
                 "auth": {
-                    "mode": "bearer_token",
+                    "strategy": "static_bearer",
                     "secret_backend": "environment",
-                    "reference_key": "CONNECTOR_AUTH_PRIMARY",
+                    "secret_bindings": {"token": "CONNECTOR_AUTH_PRIMARY"},
+                    "public_config": {},
                 },
             },
             connect_timeout_seconds=5,
@@ -1168,9 +1258,10 @@ class CustomApiExecutionTests(TestCase):
                     "request": {"path": "/findings", "query_params": {}},
                     "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
                     "auth": {
-                        "mode": "bearer_token",
+                        "strategy": "static_bearer",
                         "secret_backend": "environment",
-                        "reference_key": "CONNECTOR_AUTH_MISSING",
+                        "secret_bindings": {"token": "CONNECTOR_AUTH_MISSING"},
+                        "public_config": {},
                     },
                 },
                 connect_timeout_seconds=5,
@@ -1178,10 +1269,7 @@ class CustomApiExecutionTests(TestCase):
             )
 
         self.assertEqual(exc.exception.category, "invalid_request_configuration")
-        self.assertEqual(
-            exc.exception.details["reference_key"],
-            "CONNECTOR_AUTH_MISSING",
-        )
+        self.assertEqual(exc.exception.details["binding"], "token")
 
     @patch.dict(
         "os.environ",
@@ -1209,10 +1297,10 @@ class CustomApiExecutionTests(TestCase):
                 "request": {"path": "/findings", "query_params": {"status": "open"}},
                 "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
                 "auth": {
-                    "mode": "api_key_query",
+                    "strategy": "static_query",
                     "secret_backend": "environment",
-                    "reference_key": "CONNECTOR_AUTH_QUERY",
-                    "query_param_name": "api_key",
+                    "secret_bindings": {"secret": "CONNECTOR_AUTH_QUERY"},
+                    "public_config": {"query_param_name": "api_key"},
                 },
             },
             connect_timeout_seconds=5,
@@ -1251,10 +1339,10 @@ class CustomApiExecutionTests(TestCase):
                 "request": {"path": "/findings", "query_params": {}},
                 "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
                 "auth": {
-                    "mode": "basic_auth",
+                    "strategy": "basic_auth",
                     "secret_backend": "environment",
-                    "reference_key": "CONNECTOR_AUTH_PASSWORD",
-                    "username": "api-user",
+                    "secret_bindings": {"password": "CONNECTOR_AUTH_PASSWORD"},
+                    "public_config": {"username": "api-user"},
                 },
             },
             connect_timeout_seconds=5,
@@ -1460,6 +1548,111 @@ class CustomApiExecutionTests(TestCase):
 
         self.assertEqual(exc.exception.category, "response_too_large")
         self.assertFalse(exc.exception.retryable)
+
+    @patch.dict(
+        "os.environ",
+        {
+            "CONNECTOR_AUTH_CLIENT_ID": "client-id",
+            "CONNECTOR_AUTH_CLIENT_SECRET": "client-secret",
+        },
+        clear=False,
+    )
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execute_custom_api_get_rejects_oauth_token_non_json_content_type(
+        self,
+        _mock_getaddrinfo,
+    ):
+        token_response = _FakeResponse(
+            headers={"Content-Type": "text/html"},
+            json_payload="<html>nope</html>",
+            content=b"<html>nope</html>",
+        )
+        session = _SequenceSession([token_response])
+
+        with self.assertRaises(WorkerExecutionError) as exc:
+            execute_custom_api_get(
+                {
+                    "step_key": "get_1",
+                    "base_url": "https://api.example.com",
+                    "request": {"path": "/findings", "query_params": {}},
+                    "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
+                    "auth": {
+                        "strategy": "oauth2_client_credentials",
+                        "secret_backend": "environment",
+                        "secret_bindings": {
+                            "client_id": "CONNECTOR_AUTH_CLIENT_ID",
+                            "client_secret": "CONNECTOR_AUTH_CLIENT_SECRET",
+                        },
+                        "public_config": {
+                            "token_url": "https://auth.example.com/oauth/token",
+                        },
+                    },
+                },
+                connect_timeout_seconds=5,
+                read_timeout_seconds=30,
+                session=session,
+            )
+
+        self.assertEqual(exc.exception.category, "invalid_response_content_type")
+        self.assertEqual(exc.exception.details["content_type"], "text/html")
+        self.assertTrue(token_response.closed)
+        self.assertTrue(session.calls[0]["stream"])
+
+    @patch.dict(
+        "os.environ",
+        {
+            "CONNECTOR_AUTH_CLIENT_ID": "client-id",
+            "CONNECTOR_AUTH_CLIENT_SECRET": "client-secret",
+        },
+        clear=False,
+    )
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execute_custom_api_get_rejects_oversized_oauth_token_response(
+        self,
+        _mock_getaddrinfo,
+    ):
+        token_response = _FakeResponse(
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(MAX_OAUTH_TOKEN_RESPONSE_BYTES + 1),
+            },
+            json_payload={"access_token": "abc"},
+            content=b'{"access_token":"abc"}',
+        )
+        session = _SequenceSession([token_response])
+
+        with self.assertRaises(WorkerExecutionError) as exc:
+            execute_custom_api_get(
+                {
+                    "step_key": "get_1",
+                    "base_url": "https://api.example.com",
+                    "request": {"path": "/findings", "query_params": {}},
+                    "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
+                    "auth": {
+                        "strategy": "oauth2_client_credentials",
+                        "secret_backend": "environment",
+                        "secret_bindings": {
+                            "client_id": "CONNECTOR_AUTH_CLIENT_ID",
+                            "client_secret": "CONNECTOR_AUTH_CLIENT_SECRET",
+                        },
+                        "public_config": {
+                            "token_url": "https://auth.example.com/oauth/token",
+                        },
+                    },
+                },
+                connect_timeout_seconds=5,
+                read_timeout_seconds=30,
+                session=session,
+            )
+
+        self.assertEqual(exc.exception.category, "response_too_large")
+        self.assertTrue(token_response.closed)
 
     @patch(
         "connectors.custom_api.socket.getaddrinfo",
@@ -1857,6 +2050,272 @@ class CustomApiExecutionTests(TestCase):
         self.assertEqual(session.calls[2]["json"]["asset_id"], "asset-9")
         self.assertEqual(session.calls[3]["url"], "https://api.example.com/final/12")
         self.assertEqual(result.evidence["step_hashes"][3]["step_key"], "get_4")
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execute_custom_api_linear_steps_supports_per_record_iteration(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _SequenceSession(
+            [
+                _FakeResponse(
+                    json_payload={"items": [{"id": 7}, {"id": 9}]},
+                    content=b'{"items":[{"id":7},{"id":9}]}',
+                ),
+                _FakeResponse(
+                    json_payload={"items": [{"title": "Created 7"}]},
+                    content=b'{"items":[{"title":"Created 7"}]}',
+                ),
+                _FakeResponse(
+                    json_payload={"items": [{"title": "Created 9"}]},
+                    content=b'{"items":[{"title":"Created 9"}]}',
+                ),
+            ]
+        )
+
+        result = execute_custom_api_linear_steps(
+            {
+                "base_url": "https://api.example.com",
+                "auth": {"mode": "none"},
+                "connector_steps": [
+                    {
+                        "step_key": "get_1",
+                        "step_type": "connector_get",
+                        "request": {"path": "/findings", "query_params": {}},
+                        "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
+                        "response_handling": {"records_path": "items"},
+                        "output_alias": "get_1",
+                    },
+                    {
+                        "step_key": "post_1",
+                        "step_type": "connector_post",
+                        "request": {
+                            "path": "/follow-up",
+                            "query_params": {"origin_id": "{{ record.id }}"},
+                            "body_json": {"finding_id": "{{ record.id }}"},
+                        },
+                        "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
+                        "iteration": {
+                            "mode": "for_each_record",
+                            "records_source": "get_1.records",
+                        },
+                        "response_handling": {"records_path": "items"},
+                        "output_alias": "post_1",
+                    },
+                ],
+                "final_output_alias": "post_1",
+            },
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            session=session,
+        )
+
+        self.assertEqual(len(result.records), 2)
+        self.assertEqual(session.calls[1]["params"]["origin_id"], 7)
+        self.assertEqual(session.calls[1]["json"]["finding_id"], 7)
+        self.assertEqual(session.calls[2]["params"]["origin_id"], 9)
+        self.assertEqual(session.calls[2]["json"]["finding_id"], 9)
+        self.assertEqual(
+            result.summary["executed_steps"][1]["records_count"],
+            2,
+        )
+        self.assertEqual(
+            result.summary["executed_steps"][1]["http_status"],
+            200,
+        )
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execute_custom_api_linear_steps_rejects_iteration_over_record_cap(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _SequenceSession(
+            [
+                _FakeResponse(
+                    json_payload={
+                        "items": [
+                            {"id": index}
+                            for index in range(MAX_ITERATION_SOURCE_RECORDS_PER_STEP + 1)
+                        ]
+                    },
+                    content=json.dumps(
+                        {
+                            "items": [
+                                {"id": index}
+                                for index in range(MAX_ITERATION_SOURCE_RECORDS_PER_STEP + 1)
+                            ]
+                        }
+                    ).encode("utf-8"),
+                )
+            ]
+        )
+
+        with self.assertRaises(WorkerExecutionError) as exc:
+            execute_custom_api_linear_steps(
+                {
+                    "base_url": "https://api.example.com",
+                    "auth": {"mode": "none"},
+                    "connector_steps": [
+                        {
+                            "step_key": "get_1",
+                            "step_type": "connector_get",
+                            "request": {"path": "/findings", "query_params": {}},
+                            "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
+                            "response_handling": {"records_path": "items"},
+                            "output_alias": "get_1",
+                        },
+                        {
+                            "step_key": "post_1",
+                            "step_type": "connector_post",
+                            "request": {
+                                "path": "/follow-up",
+                                "query_params": {},
+                                "body_json": {"finding_id": "{{ record.id }}"},
+                            },
+                            "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
+                            "iteration": {
+                                "mode": "for_each_record",
+                                "records_source": "get_1.records",
+                            },
+                            "response_handling": {"records_path": "items"},
+                            "output_alias": "post_1",
+                        },
+                    ],
+                    "final_output_alias": "post_1",
+                },
+                connect_timeout_seconds=5,
+                read_timeout_seconds=30,
+                session=session,
+            )
+
+        self.assertEqual(exc.exception.category, "invalid_request_configuration")
+        self.assertEqual(len(session.calls), 1)
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execute_custom_api_linear_steps_rejects_iteration_aggregate_record_overflow(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _SequenceSession(
+            [
+                _FakeResponse(
+                    json_payload={"items": [{"id": 7}, {"id": 9}]},
+                    content=b'{"items":[{"id":7},{"id":9}]}',
+                ),
+                _FakeResponse(
+                    json_payload={
+                        "items": [{"title": f"Created {index}"} for index in range(300)]
+                    },
+                    content=json.dumps(
+                        {"items": [{"title": f"Created {index}"} for index in range(300)]}
+                    ).encode("utf-8"),
+                ),
+                _FakeResponse(
+                    json_payload={
+                        "items": [{"title": f"Created {index}"} for index in range(300, 600)]
+                    },
+                    content=json.dumps(
+                        {
+                            "items": [
+                                {"title": f"Created {index}"}
+                                for index in range(300, 600)
+                            ]
+                        }
+                    ).encode("utf-8"),
+                ),
+            ]
+        )
+
+        with self.assertRaises(WorkerExecutionError) as exc:
+            execute_custom_api_linear_steps(
+                {
+                    "base_url": "https://api.example.com",
+                    "auth": {"mode": "none"},
+                    "connector_steps": [
+                        {
+                            "step_key": "get_1",
+                            "step_type": "connector_get",
+                            "request": {"path": "/findings", "query_params": {}},
+                            "limits": {"timeout_seconds": 30, "max_response_bytes": 200000},
+                            "response_handling": {"records_path": "items"},
+                            "output_alias": "get_1",
+                        },
+                        {
+                            "step_key": "post_1",
+                            "step_type": "connector_post",
+                            "request": {
+                                "path": "/follow-up",
+                                "query_params": {"origin_id": "{{ record.id }}"},
+                                "body_json": {"finding_id": "{{ record.id }}"},
+                            },
+                            "limits": {"timeout_seconds": 30, "max_response_bytes": 200000},
+                            "iteration": {
+                                "mode": "for_each_record",
+                                "records_source": "get_1.records",
+                            },
+                            "response_handling": {"records_path": "items"},
+                            "output_alias": "post_1",
+                        },
+                    ],
+                    "final_output_alias": "post_1",
+                },
+                connect_timeout_seconds=5,
+                read_timeout_seconds=30,
+                session=session,
+            )
+
+        self.assertEqual(exc.exception.category, "response_limit_exceeded")
+        self.assertEqual(exc.exception.details["max_records"], MAX_OUTPUT_RECORDS_PER_STEP)
+        self.assertEqual(exc.exception.details["stage"], "iteration_aggregate")
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execute_custom_api_get_rejects_child_record_expansion_overflow(
+        self,
+        _mock_getaddrinfo,
+    ):
+        child_records = [{"id": index} for index in range(MAX_OUTPUT_RECORDS_PER_STEP + 1)]
+        session = _FakeSession(
+            _FakeResponse(
+                json_payload=[{"parent_id": "asset-1", "children": child_records}],
+                content=json.dumps(
+                    [{"parent_id": "asset-1", "children": child_records}]
+                ).encode("utf-8"),
+            )
+        )
+
+        with self.assertRaises(WorkerExecutionError) as exc:
+            execute_custom_api_get(
+                {
+                    "base_url": "https://api.example.com",
+                    "request": {"path": "/assets", "query_params": {}},
+                    "limits": {"timeout_seconds": 30, "max_response_bytes": 200000},
+                    "response_handling": {
+                        "child_records_path": "children",
+                        "preserved_parent_fields": ["parent_id"],
+                    },
+                    "normalization": {"mode": "records_contract_v1"},
+                    "auth": {"mode": "none"},
+                },
+                connect_timeout_seconds=5,
+                read_timeout_seconds=30,
+                session=session,
+            )
+
+        self.assertEqual(exc.exception.category, "response_limit_exceeded")
+        self.assertEqual(exc.exception.details["max_records"], MAX_OUTPUT_RECORDS_PER_STEP)
+        self.assertEqual(exc.exception.details["stage"], "child_record_expansion")
 
     @patch(
         "connectors.custom_api.socket.getaddrinfo",

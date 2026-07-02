@@ -36,6 +36,35 @@ class TenarieCoreClientTests(TestCase):
 
         self.assertIn("https://", str(exc.exception))
 
+    def test_client_accepts_local_http_base_url_when_explicitly_allowed(self):
+        client = TenarieCoreClient(
+            base_url="http://localhost:8000",
+            api_token="worker-token",
+            allow_insecure_http=True,
+        )
+
+        self.assertEqual(client.base_url, "http://localhost:8000")
+
+    def test_client_accepts_allowlisted_dev_http_ip_when_explicitly_allowed(self):
+        client = TenarieCoreClient(
+            base_url="http://192.168.1.25:8000",
+            api_token="worker-token",
+            allow_insecure_http=True,
+            allowed_insecure_hosts=["192.168.1.25"],
+        )
+
+        self.assertEqual(client.base_url, "http://192.168.1.25:8000")
+
+    def test_client_rejects_remote_http_base_url_even_when_insecure_http_is_allowed(self):
+        with self.assertRaises(ValueError) as exc:
+            TenarieCoreClient(
+                base_url="http://tenant.example.com",
+                api_token="worker-token",
+                allow_insecure_http=True,
+            )
+
+        self.assertIn("TENARIE_INSECURE_DEV_CORE_HOSTS", str(exc.exception))
+
     def test_claim_jobs_uses_bearer_token_and_expected_path(self):
         session = _FakeSession(
             {

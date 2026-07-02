@@ -4,6 +4,8 @@ x-worker-common: &worker-common
   image: tenarie-connector-worker:latest
   env_file:
     - .env
+  extra_hosts:
+    - "${TENARIE_DOCKER_CORE_HOST_ALIAS:-host.docker.internal}:host-gateway"
   restart: unless-stopped
   stop_grace_period: 30s
   security_opt:

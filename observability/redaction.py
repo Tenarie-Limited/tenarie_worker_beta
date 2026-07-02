@@ -43,53 +43,23 @@ def summarize_source_payload(source_payload: dict[str, Any]) -> dict[str, Any]:
 
 def summarize_auth_payload(auth_payload: dict[str, Any]) -> dict[str, Any]:
     """Return a log-safe auth summary without secret material."""
-    auth_mode = str(auth_payload.get("mode") or "").strip()
-    if auth_mode in {"", "none"}:
-        return {"mode": "none"}
-    if auth_mode == "bearer_token":
-        summary = {
-            "mode": "bearer_token",
-            "secret_backend": auth_payload.get("secret_backend", ""),
-            "reference_key": auth_payload.get("reference_key")
-            or auth_payload.get("env_var", ""),
-        }
-        if auth_payload.get("bearer_token"):
-            summary["bearer_token"] = REDACTED_VALUE
-        return summary
-    if auth_mode == "api_key_header":
-        summary = {
-            "mode": "api_key_header",
-            "secret_backend": auth_payload.get("secret_backend", ""),
-            "reference_key": auth_payload.get("reference_key")
-            or auth_payload.get("env_var", ""),
-            "header_name": auth_payload.get("header_name", ""),
-        }
-        if auth_payload.get("api_key"):
-            summary["api_key"] = REDACTED_VALUE
-        return summary
-    if auth_mode == "api_key_query":
-        summary = {
-            "mode": "api_key_query",
-            "secret_backend": auth_payload.get("secret_backend", ""),
-            "reference_key": auth_payload.get("reference_key")
-            or auth_payload.get("env_var", ""),
-            "query_param_name": auth_payload.get("query_param_name", ""),
-        }
-        if auth_payload.get("api_key"):
-            summary["api_key"] = REDACTED_VALUE
-        return summary
-    if auth_mode == "basic_auth":
-        summary = {
-            "mode": "basic_auth",
-            "secret_backend": auth_payload.get("secret_backend", ""),
-            "reference_key": auth_payload.get("reference_key")
-            or auth_payload.get("env_var", ""),
-            "username": auth_payload.get("username", ""),
-        }
-        if auth_payload.get("password"):
-            summary["password"] = REDACTED_VALUE
-        return summary
-    return {"mode": auth_mode or "unknown"}
+    strategy = str(
+        auth_payload.get("strategy") or auth_payload.get("mode") or ""
+    ).strip()
+    if strategy in {"", "none"}:
+        return {"strategy": "none"}
+
+    public_config = auth_payload.get("public_config", {}) or {}
+    secret_bindings = auth_payload.get("secret_bindings", {}) or {}
+    summary = {
+        "strategy": strategy,
+        "secret_backend": auth_payload.get("secret_backend", ""),
+        "secret_binding_keys": sorted(secret_bindings.keys()),
+        "public_config": _sanitize_mapping(dict(public_config)),
+    }
+    if strategy == "oauth2_client_credentials":
+        summary["oauth_flow"] = "client_credentials"
+    return summary
 
 
 def sanitize_error_details(details: dict[str, Any] | None) -> dict[str, Any]:

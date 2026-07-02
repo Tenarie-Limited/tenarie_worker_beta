@@ -417,6 +417,8 @@ def build_tenarie_client(*, settings: WorkerRuntimeSettings) -> TenarieCoreClien
     return TenarieCoreClient(
         base_url=settings.tenarie_core_base_url,
         api_token=settings.tenarie_worker_api_token,
+        allow_insecure_http=settings.allow_insecure_dev_core_transport,
+        allowed_insecure_hosts=settings.insecure_dev_core_hosts,
         connect_timeout_seconds=settings.connect_timeout_seconds,
         read_timeout_seconds=settings.read_timeout_seconds,
     )

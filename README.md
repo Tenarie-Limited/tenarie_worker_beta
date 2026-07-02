@@ -42,7 +42,7 @@ The current proven slice is intentionally narrow and production-minded:
   - `vulnerabilities:create`
 - supported execution model:
   - outbound `https://` source calls only
-  - worker callback to Tenarie over `https://` only
+  - worker callback to Tenarie over `https://` in normal operation
   - local worker-owned secret resolution through environment references
 
 What this worker now does well:
@@ -51,6 +51,7 @@ What this worker now does well:
 - keeps the health endpoint minimal
 - narrows Celery retries to transport failures instead of all exceptions
 - validates the Tenarie control-plane base URL as `https://`
+- allows a narrow debug-only `http://` exception for local worker-to-core development through loopback or one explicit dev host/IP allowlist
 - handles malformed upstream `Content-Length` headers safely
 - uses graceful shutdown and bounded retry backoff in the long-running polling commands
 
@@ -76,6 +77,11 @@ This worker is built around a simple boundary:
 - outbound source APIs must be `https://`
 - the Tenarie control-plane URL must also be `https://`
 
+Local development exception:
+
+- when `DJANGO_DEBUG=True` and `TENARIE_ALLOW_INSECURE_DEV_CORE_TRANSPORT=True`, the worker may talk to Tenarie Core over `http://` only for loopback hosts or one exact host/IP listed in `TENARIE_INSECURE_DEV_CORE_HOSTS`
+- it does not relax the worker's outbound source-request `https://` rules
+
 The health surface is intentionally small:
 
 - `GET /health/` returns only a minimal readiness payload
@@ -99,9 +105,10 @@ Recommended Django settings:
 Local development convenience:
 
 - when `DJANGO_DEBUG=True`, the worker will generate an ephemeral `SECRET_KEY` automatically if one is not provided
+- when `DJANGO_DEBUG=True` and `TENARIE_ALLOW_INSECURE_DEV_CORE_TRANSPORT=True`, the worker may use a loopback `http://` `TENARIE_CORE_BASE_URL` or one exact host/IP listed in `TENARIE_INSECURE_DEV_CORE_HOSTS` for local development
 - when `DJANGO_DEBUG=False`, startup fails if `DJANGO_SECRET_KEY` is missing or still using the placeholder pattern
 
-The example env file is at [`.env.example`](./.env.example).
+The example env file is at [`env.example`](./env.example).
 Keep your real `.env` local only; this repository includes a service-local [`.gitignore`](./.gitignore) so it is not committed by default.
 
 ## Local setup
@@ -111,8 +118,9 @@ From the repository root:
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
+pip install -r services/connector_worker/requirements.txt
+cd services/connector_worker
+cp env.example .env
 ```
 
 Then set at least:
@@ -128,6 +136,27 @@ TENARIE_WORKER_CAPABILITY_KEYS=custom_api:get_json,custom_api:linear_steps
 REDIS_PASSWORD=<redis-password>
 ```
 
+Docker-based local development example:
+
+```env
+DJANGO_DEBUG=True
+TENARIE_ALLOW_INSECURE_DEV_CORE_TRANSPORT=True
+TENARIE_INSECURE_DEV_CORE_HOSTS=192.168.1.25
+TENARIE_CORE_BASE_URL=http://192.168.1.25:8000
+```
+
+If you point the worker at a local tenant domain such as
+`http://your-tenant.tenarie.local:8000`, also set a Docker host alias so the
+container resolves that hostname back to the machine running Django:
+
+```env
+TENARIE_DOCKER_CORE_HOST_ALIAS=your-tenant.tenarie.local
+```
+
+The bundled compose stack maps `TENARIE_DOCKER_CORE_HOST_ALIAS` to Docker's
+`host-gateway`. Keep this alias equal to the hostname portion of
+`TENARIE_CORE_BASE_URL` when you use a local `.tenarie.local` tenant domain.
+
 If your connector auth reference uses a worker-local environment secret, add that too. Example:
 
 ```env
@@ -137,9 +166,16 @@ TENARIE_CONTROL_TESTS_SOURCE_TOKEN=<source-api-token>
 Run validation:
 
 ```bash
+cd services/connector_worker
 python manage.py check
 python -m unittest discover tests
 ```
+
+Focused entry points:
+
+- `python -m unittest tests.test_worker_settings`
+- `python -m unittest tests.test_tenarie_client`
+- `python -m unittest tests.test_custom_api`
 
 ## Docker and compose
 
@@ -157,15 +193,28 @@ The executor consumes the queued jobs and performs the outbound calls.
 Typical flow:
 
 ```bash
+cd services/connector_worker
 docker compose build
 docker compose up -d redis worker-executor worker-poller
 docker compose ps
 docker compose logs -f redis worker-poller worker-executor
 ```
 
+When local Django runs on a tenant domain such as
+`http://your-tenant.tenarie.local:8000`, set
+`TENARIE_DOCKER_CORE_HOST_ALIAS=your-tenant.tenarie.local` in the worker
+`.env`, then recreate the worker services so the alias is injected into the
+containers:
+
+```bash
+cd services/connector_worker
+docker compose up -d --build --force-recreate worker-poller worker-executor
+```
+
 Manual broker-aware healthcheck:
 
 ```bash
+cd services/connector_worker
 docker compose run --rm worker-poller \
   python manage.py worker_healthcheck --check-broker
 ```
@@ -181,38 +230,53 @@ Expected output:
 Run one direct claim-and-execute cycle:
 
 ```bash
+cd services/connector_worker
 python manage.py run_connector_worker_once
 ```
 
 Run the direct polling loop:
 
 ```bash
+cd services/connector_worker
 python manage.py run_connector_worker
 ```
 
 Run one Celery-backed poller cycle:
 
 ```bash
+cd services/connector_worker
 python manage.py run_connector_worker_poller_once
 ```
 
 Run the Celery-backed poller loop:
 
 ```bash
+cd services/connector_worker
 python manage.py run_connector_worker_poller
 ```
 
 Run the Celery executor:
 
 ```bash
+cd services/connector_worker
 celery -A config.celery worker -l info
 ```
+
+## Key modules
+
+- `runtime/worker_settings.py`: validates environment variables and normalizes runtime defaults.
+- `runtime/core_url_policy.py`: enforces the worker-to-core transport policy, including the debug-only explicit HTTP allowlist exception.
+- `runtime/services.py`: claim-cycle, dispatch, and execution orchestration for jobs and preview runs.
+- `connectors/custom_api.py`: safe execution helpers for the approved `custom_api` source contract.
+- `tenarie_client/client.py`: small HTTP client for claim, config, heartbeat, and result submission.
+- `tests/`: focused regression coverage for the runtime policy, client, and source execution seams.
 
 ## Health endpoint
 
 Run the Django app locally:
 
 ```bash
+cd services/connector_worker
 python manage.py runserver 0.0.0.0:8010
 ```
 
@@ -262,8 +326,17 @@ Use:
 
 Do not use:
 
-- `http://localhost:8000`
 - plain HTTP tenant-domain development URLs
+
+Debug-only exception:
+
+- `http://localhost:8000`
+- `http://127.0.0.1:8000`
+- loopback `http://[::1]:8000`
+- one exact `http://` host or IP listed in `TENARIE_INSECURE_DEV_CORE_HOSTS`
+
+These HTTP URLs are valid only when both `DJANGO_DEBUG=True` and `TENARIE_ALLOW_INSECURE_DEV_CORE_TRANSPORT=True`.
+`TENARIE_INSECURE_DEV_CORE_HOSTS` is exact-match only. Do not use wildcards or CIDR ranges.
 
 ### `claimed=0` or `dispatched=0`
 
@@ -296,4 +369,4 @@ Use these in this order:
 1. [HOWTO_GUIDE.md](./HOWTO_GUIDE.md) for the fastest product-shaped example
 2. [E2E_TEST_GUIDE.md](./E2E_TEST_GUIDE.md) for the deeper end-to-end validation pass
 3. [compose.yaml](./compose.yaml) for the bundled customer-hosted stack
-4. [`.env.example`](./.env.example) for the environment contract
+4. [`env.example`](./env.example) for the environment contract

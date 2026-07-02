@@ -7,7 +7,11 @@ from unittest.mock import patch
 import requests
 
 from connectors.custom_api import WorkerExecutionError
-from runtime.services import dispatch_claim_cycle, process_claim_cycle
+from runtime.services import (
+    build_tenarie_client,
+    dispatch_claim_cycle,
+    process_claim_cycle,
+)
 from runtime.tasks import execute_claimed_job_task, execute_claimed_preview_run_task
 from runtime.worker_settings import WorkerRuntimeSettings
 from tenarie_client.client import (
@@ -103,6 +107,33 @@ class RuntimeServiceTests(TestCase):
             max_jobs=5,
             poll_interval_seconds=15,
             heartbeat_message="Worker started job",
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+        )
+
+    @patch("runtime.services.TenarieCoreClient")
+    def test_build_tenarie_client_passes_dev_core_transport_flag(self, client_mock):
+        insecure_settings = WorkerRuntimeSettings(
+            tenarie_core_base_url="http://127.0.0.1:8000",
+            tenarie_worker_api_token="worker-token",
+            worker_id="worker-1",
+            capability_keys=["custom_api:get_json"],
+            max_jobs=5,
+            poll_interval_seconds=15,
+            heartbeat_message="Worker started job",
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            allow_insecure_dev_core_transport=True,
+            insecure_dev_core_hosts=["192.168.1.25"],
+        )
+
+        build_tenarie_client(settings=insecure_settings)
+
+        client_mock.assert_called_once_with(
+            base_url="http://127.0.0.1:8000",
+            api_token="worker-token",
+            allow_insecure_http=True,
+            allowed_insecure_hosts=["192.168.1.25"],
             connect_timeout_seconds=5,
             read_timeout_seconds=30,
         )

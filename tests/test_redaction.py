@@ -23,56 +23,58 @@ class RedactionHelperTests(TestCase):
                 },
                 "limits": {"timeout_seconds": 30, "max_response_bytes": 2048},
                 "auth": {
-                    "mode": "bearer_token",
+                    "strategy": "static_bearer",
                     "secret_backend": "environment",
-                    "reference_key": "CONNECTOR_AUTH_PRIMARY",
+                    "secret_bindings": {"token": "CONNECTOR_AUTH_PRIMARY"},
+                    "public_config": {},
                 },
             }
         )
 
         self.assertEqual(summary["base_url"], "https://api.example.com")
         self.assertEqual(summary["request"]["query_param_keys"], ["status", "token"])
-        self.assertEqual(summary["auth"]["reference_key"], "CONNECTOR_AUTH_PRIMARY")
-        self.assertNotIn("bearer_token", summary["auth"])
+        self.assertEqual(summary["auth"]["strategy"], "static_bearer")
+        self.assertEqual(summary["auth"]["secret_binding_keys"], ["token"])
+        self.assertNotIn("secret_bindings", summary["auth"])
 
     def test_summarize_auth_payload_redacts_api_key_header_mode(self):
         summary = summarize_auth_payload(
             {
-                "mode": "api_key_header",
+                "strategy": "static_header",
                 "secret_backend": "environment",
-                "reference_key": "CONNECTOR_AUTH_HEADER",
-                "header_name": "X-API-Key",
+                "secret_bindings": {"secret": "CONNECTOR_AUTH_HEADER"},
+                "public_config": {"header_name": "X-API-Key"},
             }
         )
 
-        self.assertEqual(summary["reference_key"], "CONNECTOR_AUTH_HEADER")
-        self.assertEqual(summary["header_name"], "X-API-Key")
+        self.assertEqual(summary["secret_binding_keys"], ["secret"])
+        self.assertEqual(summary["public_config"]["header_name"], "X-API-Key")
 
     def test_summarize_auth_payload_redacts_api_key_query_mode(self):
         summary = summarize_auth_payload(
             {
-                "mode": "api_key_query",
+                "strategy": "static_query",
                 "secret_backend": "environment",
-                "reference_key": "CONNECTOR_AUTH_QUERY",
-                "query_param_name": "api_key",
+                "secret_bindings": {"secret": "CONNECTOR_AUTH_QUERY"},
+                "public_config": {"query_param_name": "api_key"},
             }
         )
 
-        self.assertEqual(summary["reference_key"], "CONNECTOR_AUTH_QUERY")
-        self.assertEqual(summary["query_param_name"], "api_key")
+        self.assertEqual(summary["secret_binding_keys"], ["secret"])
+        self.assertEqual(summary["public_config"]["query_param_name"], "api_key")
 
     def test_summarize_auth_payload_redacts_basic_auth_mode(self):
         summary = summarize_auth_payload(
             {
-                "mode": "basic_auth",
+                "strategy": "basic_auth",
                 "secret_backend": "environment",
-                "reference_key": "CONNECTOR_AUTH_PASSWORD",
-                "username": "api-user",
+                "secret_bindings": {"password": "CONNECTOR_AUTH_PASSWORD"},
+                "public_config": {"username": "api-user"},
             }
         )
 
-        self.assertEqual(summary["reference_key"], "CONNECTOR_AUTH_PASSWORD")
-        self.assertEqual(summary["username"], "api-user")
+        self.assertEqual(summary["secret_binding_keys"], ["password"])
+        self.assertEqual(summary["public_config"]["username"], "api-user")
 
     def test_sanitize_error_details_redacts_nested_sensitive_fields(self):
         sanitized = sanitize_error_details(

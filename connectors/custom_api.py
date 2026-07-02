@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 import ipaddress
@@ -14,6 +15,12 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
+
+from .constants import (
+    MAX_ITERATION_SOURCE_RECORDS_PER_STEP,
+    MAX_OAUTH_TOKEN_RESPONSE_BYTES,
+    MAX_OUTPUT_RECORDS_PER_STEP,
+)
 
 BLOCKED_HOSTNAMES = {
     "localhost",
@@ -61,6 +68,19 @@ class _JsonRequestResult:
     payload: Any
     status_code: int
     response_hash: str
+
+
+def _raise_step_record_limit_exceeded(*, details: dict[str, Any]) -> None:
+    """Raise one structured non-retryable error for excessive record fan-out."""
+    raise WorkerExecutionError(
+        category="response_limit_exceeded",
+        message="Remote API response exceeded the per-step record cap.",
+        retryable=False,
+        details={
+            "max_records": MAX_OUTPUT_RECORDS_PER_STEP,
+            **details,
+        },
+    )
 
 
 def execute_custom_api_execution_plan(
@@ -250,45 +270,64 @@ def execute_custom_api_linear_steps(
         limits = connector_step.get("limits", {}) or {}
         pagination = connector_step.get("pagination", {}) or {}
         checkpointing = connector_step.get("checkpointing", {}) or {}
+        iteration = connector_step.get("iteration", {}) or {}
         response_handling = connector_step.get("response_handling", {}) or {}
         normalization = connector_step.get("normalization", {}) or {}
         max_response_bytes = int(limits.get("max_response_bytes", 1048576))
         timeout_seconds = int(limits.get("timeout_seconds", read_timeout_seconds))
+        method = "POST" if step_type == "connector_post" else "GET"
 
-        rendered_path = _render_template_value(
-            str(request_payload.get("path") or "").strip(),
-            context=execution_context,
-        )
-        rendered_query_params = _render_template_value(
-            request_payload.get("query_params", {}) or {},
-            context=execution_context,
-        )
-        rendered_body_json = None
-        method = "GET"
-        if step_type == "connector_post":
-            method = "POST"
-            rendered_body_json = _render_template_value(
-                request_payload.get("body_json", {}) or {},
+        if iteration:
+            step_result = _execute_iterated_custom_api_request(
+                method=method,
+                step_key=step_key,
+                base_url=base_url,
+                request_payload=request_payload,
+                auth_payload=auth_payload,
+                max_response_bytes=max_response_bytes,
+                pagination=pagination,
+                checkpointing=checkpointing,
+                iteration=iteration,
+                response_handling=response_handling,
+                normalization=normalization,
+                execution_context=execution_context,
+                connect_timeout_seconds=connect_timeout_seconds,
+                timeout_seconds=timeout_seconds,
+                session=session,
+            )
+        else:
+            rendered_path = _render_template_value(
+                str(request_payload.get("path") or "").strip(),
                 context=execution_context,
             )
+            rendered_query_params = _render_template_value(
+                request_payload.get("query_params", {}) or {},
+                context=execution_context,
+            )
+            rendered_body_json = None
+            if step_type == "connector_post":
+                rendered_body_json = _render_template_value(
+                    request_payload.get("body_json", {}) or {},
+                    context=execution_context,
+                )
 
-        step_result = _execute_custom_api_request(
-            method=method,
-            step_key=step_key,
-            base_url=base_url,
-            path=str(rendered_path or ""),
-            query_params=rendered_query_params,
-            body_json=rendered_body_json,
-            auth_payload=auth_payload,
-            max_response_bytes=max_response_bytes,
-            pagination=pagination,
-            checkpointing=checkpointing,
-            response_handling=response_handling,
-            normalization=normalization,
-            connect_timeout_seconds=connect_timeout_seconds,
-            timeout_seconds=timeout_seconds,
-            session=session,
-        )
+            step_result = _execute_custom_api_request(
+                method=method,
+                step_key=step_key,
+                base_url=base_url,
+                path=str(rendered_path or ""),
+                query_params=rendered_query_params,
+                body_json=rendered_body_json,
+                auth_payload=auth_payload,
+                max_response_bytes=max_response_bytes,
+                pagination=pagination,
+                checkpointing=checkpointing,
+                response_handling=response_handling,
+                normalization=normalization,
+                connect_timeout_seconds=connect_timeout_seconds,
+                timeout_seconds=timeout_seconds,
+                session=session,
+            )
         checkpoint_summary = step_result.summary.get("checkpoint", {}) or {}
         if isinstance(checkpoint_summary, dict) and checkpoint_summary:
             checkpoint_summaries.append(checkpoint_summary)
@@ -306,6 +345,12 @@ def execute_custom_api_linear_steps(
                 "output_alias": output_alias,
                 "http_status": step_result.summary.get("http_status", 200),
                 "records_count": len(step_result.records),
+                **(
+                    {"iteration": step_result.summary.get("iteration", {})}
+                    if isinstance(step_result.summary.get("iteration"), dict)
+                    and step_result.summary.get("iteration")
+                    else {}
+                ),
             }
         )
         step_hashes.append(
@@ -342,6 +387,141 @@ def execute_custom_api_linear_steps(
             "step_hashes": step_hashes,
             "redacted_sample": [],
         },
+    )
+
+
+def _execute_iterated_custom_api_request(
+    *,
+    method: str,
+    step_key: str,
+    base_url: str,
+    request_payload: dict[str, Any],
+    auth_payload: dict[str, Any],
+    max_response_bytes: int,
+    pagination: dict[str, Any],
+    checkpointing: dict[str, Any],
+    iteration: dict[str, Any],
+    response_handling: dict[str, Any],
+    normalization: dict[str, Any],
+    execution_context: dict[str, Any],
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> _ConnectorStepExecutionResult:
+    """Execute one request step once per earlier record and combine the results."""
+    iteration_mode = str(iteration.get("mode") or "").strip()
+    if iteration_mode != "for_each_record":
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker iteration mode is not supported.",
+            retryable=False,
+            details={"mode": iteration_mode},
+        )
+    if pagination:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker per-record iteration cannot be combined with pagination.",
+            retryable=False,
+        )
+    if checkpointing:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker per-record iteration cannot be combined with checkpointing.",
+            retryable=False,
+        )
+
+    records_source = str(iteration.get("records_source") or "").strip()
+    iterated_records = _resolve_context_reference(records_source, context=execution_context)
+    if not isinstance(iterated_records, list):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker iteration records_source must resolve to a record list.",
+            retryable=False,
+            details={"records_source": records_source},
+        )
+    if len(iterated_records) > MAX_ITERATION_SOURCE_RECORDS_PER_STEP:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker per-record iteration exceeded the configured record cap.",
+            retryable=False,
+            details={
+                "records_source": records_source,
+                "max_records": MAX_ITERATION_SOURCE_RECORDS_PER_STEP,
+            },
+        )
+
+    combined_records: list[dict[str, Any]] = []
+    request_hashes: list[str] = []
+    last_http_status = 200
+    request_count = 0
+
+    for record_index, record in enumerate(iterated_records):
+        iteration_context = {
+            **execution_context,
+            "record": record,
+            "record_index": record_index,
+        }
+        rendered_path = _render_template_value(
+            str(request_payload.get("path") or "").strip(),
+            context=iteration_context,
+        )
+        rendered_query_params = _render_template_value(
+            request_payload.get("query_params", {}) or {},
+            context=iteration_context,
+        )
+        rendered_body_json = None
+        if method.upper() == "POST":
+            rendered_body_json = _render_template_value(
+                request_payload.get("body_json", {}) or {},
+                context=iteration_context,
+            )
+
+        request_result = _execute_custom_api_request(
+            method=method,
+            step_key=step_key,
+            base_url=base_url,
+            path=str(rendered_path or ""),
+            query_params=rendered_query_params,
+            body_json=rendered_body_json,
+            auth_payload=auth_payload,
+            max_response_bytes=max_response_bytes,
+            pagination={},
+            checkpointing={},
+            response_handling=response_handling,
+            normalization=normalization,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+        request_count += 1
+        last_http_status = int(request_result.summary.get("http_status", 200) or 200)
+        request_hashes.append(request_result.response_hash)
+        if len(combined_records) + len(request_result.records) > MAX_OUTPUT_RECORDS_PER_STEP:
+            _raise_step_record_limit_exceeded(
+                details={
+                    "step_key": step_key,
+                    "stage": "iteration_aggregate",
+                    "records_source": records_source,
+                    "requests_executed": request_count,
+                }
+            )
+        combined_records.extend(request_result.records)
+
+    return _ConnectorStepExecutionResult(
+        records=combined_records,
+        summary={
+            "http_status": last_http_status,
+            "records_count": len(combined_records),
+            "iteration": {
+                "mode": "for_each_record",
+                "records_source": records_source,
+                "records_iterated": len(iterated_records),
+                "requests_executed": request_count,
+                "max_records": MAX_ITERATION_SOURCE_RECORDS_PER_STEP,
+                "max_output_records": MAX_OUTPUT_RECORDS_PER_STEP,
+            },
+        },
+        response_hash=_combine_response_hashes(request_hashes),
     )
 
 
@@ -640,8 +820,13 @@ def _perform_json_request_to_url(
 ) -> _JsonRequestResult:
     """Execute one outbound request to one fully resolved URL."""
     _validate_destination_url(request_url)
-    headers = _build_auth_headers(auth_payload)
     transport = session or requests.Session()
+    headers = _build_auth_headers(
+        auth_payload,
+        connect_timeout_seconds=connect_timeout_seconds,
+        timeout_seconds=timeout_seconds,
+        session=transport,
+    )
 
     request_kwargs = {
         "params": _apply_auth_query_params(
@@ -1607,47 +1792,66 @@ def _resolve_context_reference(reference: str, *, context: dict[str, Any]) -> An
     return current
 
 
-def _build_auth_headers(auth_payload: dict[str, Any]) -> dict[str, str]:
+def _build_auth_headers(
+    auth_payload: dict[str, Any],
+    *,
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session,
+) -> dict[str, str]:
     """Return the outbound auth headers for one worker request."""
-    auth_mode = str(auth_payload.get("mode") or "").strip()
-    if auth_mode in {"", "none"}:
+    auth_strategy = _get_auth_strategy(auth_payload)
+    public_config = auth_payload.get("public_config", {}) or {}
+    if auth_strategy in {"", "none"}:
         return {"Accept": "application/json"}
-    if auth_mode == "bearer_token":
-        secret_value = _resolve_auth_secret_value(auth_payload)
+    if auth_strategy == "static_bearer":
+        secret_value = _resolve_auth_secret_value(auth_payload, binding_key="token")
         return {
             "Accept": "application/json",
             "Authorization": f"Bearer {secret_value}",
         }
-    if auth_mode == "api_key_header":
-        header_name = str(auth_payload.get("header_name") or "").strip()
+    if auth_strategy == "static_header":
+        header_name = str(public_config.get("header_name") or "").strip()
         if not header_name:
             raise WorkerExecutionError(
                 category="invalid_request_configuration",
                 message="API key header auth requires a header name.",
                 retryable=False,
             )
-        secret_value = _resolve_auth_secret_value(auth_payload)
+        secret_value = _resolve_auth_secret_value(auth_payload, binding_key="secret")
         return {
             "Accept": "application/json",
             header_name: secret_value,
         }
-    if auth_mode == "api_key_query":
+    if auth_strategy == "static_query":
         return {"Accept": "application/json"}
-    if auth_mode == "basic_auth":
-        username = str(auth_payload.get("username") or "").strip()
+    if auth_strategy == "basic_auth":
+        username = str(public_config.get("username") or "").strip()
         if not username:
             raise WorkerExecutionError(
                 category="invalid_request_configuration",
                 message="Basic auth requires a username.",
                 retryable=False,
             )
-        password = _resolve_auth_secret_value(auth_payload)
+        password = _resolve_auth_secret_value(auth_payload, binding_key="password")
         credentials = base64.b64encode(
             f"{username}:{password}".encode("utf-8")
         ).decode("ascii")
         return {
             "Accept": "application/json",
             "Authorization": f"Basic {credentials}",
+        }
+    if auth_strategy == "oauth2_client_credentials":
+        access_token = _resolve_oauth2_client_credentials_access_token(
+            auth_payload,
+            public_config=public_config,
+            connect_timeout_seconds=connect_timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+        return {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {access_token}",
         }
     raise WorkerExecutionError(
         category="unsupported_auth_mode",
@@ -1662,23 +1866,43 @@ def _apply_auth_query_params(
     auth_payload: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Return request query params with any auth query parameter applied."""
-    auth_mode = str(auth_payload.get("mode") or "").strip()
+    auth_strategy = _get_auth_strategy(auth_payload)
+    public_config = auth_payload.get("public_config", {}) or {}
     normalized_query_params = dict(query_params or {})
-    if auth_mode != "api_key_query":
+    if auth_strategy != "static_query":
         return normalized_query_params if normalized_query_params else query_params
 
-    query_param_name = str(auth_payload.get("query_param_name") or "").strip()
+    query_param_name = str(public_config.get("query_param_name") or "").strip()
     if not query_param_name:
         raise WorkerExecutionError(
             category="invalid_request_configuration",
             message="API key query auth requires a query parameter name.",
             retryable=False,
         )
-    normalized_query_params[query_param_name] = _resolve_auth_secret_value(auth_payload)
+    normalized_query_params[query_param_name] = _resolve_auth_secret_value(
+        auth_payload,
+        binding_key="secret",
+    )
     return normalized_query_params
 
 
-def _resolve_auth_secret_value(auth_payload: dict[str, Any]) -> str:
+def _get_auth_strategy(auth_payload: dict[str, Any]) -> str:
+    """Return one normalized auth strategy from current or legacy payloads."""
+    legacy_mode = str(auth_payload.get("mode") or "").strip()
+    if legacy_mode == "bearer_token":
+        return "static_bearer"
+    if legacy_mode == "api_key_header":
+        return "static_header"
+    if legacy_mode == "api_key_query":
+        return "static_query"
+    return str(auth_payload.get("strategy") or legacy_mode or "").strip()
+
+
+def _resolve_auth_secret_value(
+    auth_payload: dict[str, Any],
+    *,
+    binding_key: str,
+) -> str:
     """Resolve one secret value locally from the worker environment."""
     secret_backend = str(auth_payload.get("secret_backend") or "environment").strip().lower()
     if secret_backend not in {"", "environment"}:
@@ -1689,35 +1913,146 @@ def _resolve_auth_secret_value(auth_payload: dict[str, Any]) -> str:
             details={"secret_backend": secret_backend},
         )
 
-    reference_key = _normalize_environment_reference_key(
-        auth_payload.get("reference_key") or auth_payload.get("env_var") or ""
-    )
+    secret_bindings = auth_payload.get("secret_bindings", {}) or {}
+    locator_value = secret_bindings.get(binding_key)
+    if locator_value in ("", None):
+        legacy_locator = auth_payload.get("reference_key") or auth_payload.get("env_var") or ""
+        locator_value = legacy_locator
+    reference_key = _normalize_environment_reference_key(locator_value, binding_key=binding_key)
     secret_value = str(os.getenv(reference_key, "") or "")
     if not secret_value:
         raise WorkerExecutionError(
             category="invalid_request_configuration",
             message="Worker auth configuration points at a missing local secret reference.",
             retryable=False,
-            details={"reference_key": reference_key},
-        )
+            details={"binding": binding_key},
+    )
     return secret_value
 
 
-def _normalize_environment_reference_key(reference_key: Any) -> str:
+def _resolve_oauth2_client_credentials_access_token(
+    auth_payload: dict[str, Any],
+    *,
+    public_config: dict[str, Any],
+    connect_timeout_seconds: int,
+    timeout_seconds: int,
+    session: requests.Session,
+) -> str:
+    """Resolve one OAuth2 client-credentials access token from the token endpoint."""
+    token_url = str(public_config.get("token_url") or "").strip()
+    if not token_url:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="OAuth2 client credentials auth requires a token URL.",
+            retryable=False,
+        )
+    _validate_destination_url(token_url)
+
+    form_data = {
+        "grant_type": "client_credentials",
+        "client_id": _resolve_auth_secret_value(auth_payload, binding_key="client_id"),
+        "client_secret": _resolve_auth_secret_value(
+            auth_payload,
+            binding_key="client_secret",
+        ),
+    }
+    scope = str(public_config.get("scope") or "").strip()
+    audience = str(public_config.get("audience") or "").strip()
+    if scope:
+        form_data["scope"] = scope
+    if audience:
+        form_data["audience"] = audience
+
+    response = session.post(
+        token_url,
+        data=form_data,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        timeout=(connect_timeout_seconds, timeout_seconds),
+        allow_redirects=False,
+        stream=True,
+    )
+    try:
+        if response.status_code in {400, 401, 403}:
+            raise WorkerExecutionError(
+                category="source_authentication_failed",
+                message=f"OAuth2 token endpoint returned HTTP {response.status_code}.",
+                retryable=False,
+                details={"http_status": response.status_code},
+            )
+        if response.status_code >= 400:
+            raise WorkerExecutionError(
+                category="remote_api_error",
+                message=f"OAuth2 token endpoint returned HTTP {response.status_code}.",
+                retryable=False,
+                details={"http_status": response.status_code},
+            )
+
+        content_length = _parse_content_length_header(response.headers.get("Content-Length"))
+        if (
+            content_length is not None
+            and content_length > MAX_OAUTH_TOKEN_RESPONSE_BYTES
+        ):
+            raise WorkerExecutionError(
+                category="response_too_large",
+                message="OAuth2 token endpoint response exceeded the configured size limit.",
+                retryable=False,
+            )
+
+        content_type = str(response.headers.get("Content-Type") or "").lower()
+        if "application/json" not in content_type:
+            raise WorkerExecutionError(
+                category="invalid_response_content_type",
+                message="OAuth2 token endpoint response must be JSON.",
+                retryable=False,
+                details={"content_type": content_type},
+            )
+
+        response_bytes = _read_bounded_response_bytes(
+            response=response,
+            max_response_bytes=MAX_OAUTH_TOKEN_RESPONSE_BYTES,
+        )
+        try:
+            payload = json.loads(response_bytes)
+        except json.JSONDecodeError as exc:
+            raise WorkerExecutionError(
+                category="remote_response_invalid",
+                message="OAuth2 token endpoint returned invalid JSON.",
+                retryable=False,
+            ) from exc
+
+        access_token = str((payload or {}).get("access_token") or "").strip()
+        if not access_token:
+            raise WorkerExecutionError(
+                category="remote_response_invalid",
+                message="OAuth2 token endpoint response did not include access_token.",
+                retryable=False,
+            )
+        return access_token
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+
+def _normalize_environment_reference_key(reference_key: Any, *, binding_key: str) -> str:
     """Require environment-backed auth references to use an upper-case env-var key."""
     normalized_reference_key = str(reference_key or "").strip()
     if not normalized_reference_key:
         raise WorkerExecutionError(
             category="invalid_request_configuration",
-            message="Worker auth configuration is missing a secret reference key.",
+            message="Worker auth configuration is missing a secret binding locator.",
             retryable=False,
+            details={"binding": binding_key},
         )
     if not ENVIRONMENT_REFERENCE_PATTERN.fullmatch(normalized_reference_key):
         raise WorkerExecutionError(
             category="invalid_request_configuration",
-            message="Worker auth reference keys must be valid upper-case environment variable names.",
+            message="Worker auth binding locators must be valid upper-case environment variable names.",
             retryable=False,
-            details={"reference_key": normalized_reference_key},
+            details={"binding": binding_key},
         )
     return normalized_reference_key
 
@@ -1805,6 +2140,7 @@ def _normalize_records(
         )
 
     records_path = str(normalized_response_handling.get("records_path") or "").strip()
+    extracted_payload = payload
     if records_path:
         extracted_payload = _resolve_payload_reference(payload=payload, reference=records_path)
         if extracted_payload is _MISSING:
@@ -1814,26 +2150,31 @@ def _normalize_records(
                 retryable=False,
                 details={"records_path": records_path},
             )
-        normalized_records, summary = _normalize_extracted_payload(extracted_payload)
-        normalized_records, normalization_summary = _apply_normalization(
-            normalized_records,
-            normalization=normalization,
-        )
-        return normalized_records, {
-            **summary,
-            **normalization_summary,
-            "records_path": records_path,
-        }
 
-    normalized_records, summary = _normalize_extracted_payload(payload)
+    normalized_records, summary = _normalize_extracted_payload(extracted_payload)
+    if len(normalized_records) > MAX_OUTPUT_RECORDS_PER_STEP:
+        _raise_step_record_limit_exceeded(
+            details={
+                "stage": "records_extraction",
+                **({"records_path": records_path} if records_path else {}),
+            }
+        )
+    normalized_records, expansion_summary = _expand_child_records(
+        normalized_records,
+        response_handling=normalized_response_handling,
+    )
     normalized_records, normalization_summary = _apply_normalization(
         normalized_records,
         normalization=normalization,
     )
-    return normalized_records, {
+    result_summary = {
         **summary,
+        **expansion_summary,
         **normalization_summary,
     }
+    if records_path:
+        result_summary["records_path"] = records_path
+    return normalized_records, result_summary
 
 
 def _normalize_extracted_payload(payload: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1861,6 +2202,104 @@ def _normalize_record(record: Any) -> dict[str, Any]:
     if isinstance(record, dict):
         return record
     return {"value": record}
+
+
+def _expand_child_records(
+    records: list[dict[str, Any]],
+    *,
+    response_handling: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Expand nested child records from each parent record when configured."""
+    child_records_path = str(response_handling.get("child_records_path") or "").strip()
+    if not child_records_path:
+        return records, {}
+
+    preserved_parent_fields = response_handling.get("preserved_parent_fields", []) or []
+    if not isinstance(preserved_parent_fields, list):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker response handling preserved parent fields must be a JSON array.",
+            retryable=False,
+        )
+
+    expanded_records: list[dict[str, Any]] = []
+    for parent_record in records:
+        child_payload = _resolve_payload_reference(
+            payload=parent_record,
+            reference=child_records_path,
+        )
+        if child_payload is _MISSING:
+            raise WorkerExecutionError(
+                category="invalid_response_shape",
+                message="Remote API response did not match the configured child records path.",
+                retryable=False,
+                details={"child_records_path": child_records_path},
+            )
+
+        child_records, _summary = _normalize_extracted_payload(child_payload)
+        parent_context = _build_parent_context(
+            parent_record=parent_record,
+            preserved_parent_fields=preserved_parent_fields,
+        )
+        for child_record in child_records:
+            if len(expanded_records) >= MAX_OUTPUT_RECORDS_PER_STEP:
+                _raise_step_record_limit_exceeded(
+                    details={
+                        "stage": "child_record_expansion",
+                        "child_records_path": child_records_path,
+                    }
+                )
+            expanded_record = dict(child_record)
+            if parent_context:
+                if "parent_context" in expanded_record:
+                    raise WorkerExecutionError(
+                        category="invalid_response_shape",
+                        message="Expanded child records may not already define parent_context.",
+                        retryable=False,
+                    )
+                expanded_record["parent_context"] = deepcopy(parent_context)
+            expanded_records.append(expanded_record)
+
+    return expanded_records, {
+        "child_records_path": child_records_path,
+        "parent_records_count": len(records),
+        "child_records_count": len(expanded_records),
+        "preserved_parent_fields_count": len(preserved_parent_fields),
+    }
+
+
+def _build_parent_context(
+    *,
+    parent_record: dict[str, Any],
+    preserved_parent_fields: list[Any],
+) -> dict[str, Any]:
+    """Build one explicit parent-context payload for expanded child records."""
+    parent_context: dict[str, Any] = {}
+    for preserved_parent_field in preserved_parent_fields:
+        field_path = str(preserved_parent_field or "").strip()
+        if not field_path:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker preserved parent fields must not be blank.",
+                retryable=False,
+            )
+        field_value = _resolve_payload_reference(
+            payload=parent_record,
+            reference=field_path,
+        )
+        if field_value is _MISSING:
+            raise WorkerExecutionError(
+                category="invalid_response_shape",
+                message="Remote API response did not match the configured preserved parent field.",
+                retryable=False,
+                details={"source_path": field_path},
+            )
+        _set_payload_reference(
+            payload=parent_context,
+            reference=field_path,
+            value=field_value,
+        )
+    return parent_context
 
 
 def _apply_normalization(

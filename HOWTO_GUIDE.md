@@ -133,6 +133,8 @@ REDIS_PASSWORD=<redis-password>
 Important:
 
 - `TENARIE_CORE_BASE_URL` must be `https://`
+- local Docker development may use `http://` only when `DJANGO_DEBUG=True`, `TENARIE_ALLOW_INSECURE_DEV_CORE_TRANSPORT=True`, and the exact host/IP is listed in `TENARIE_INSECURE_DEV_CORE_HOSTS`
+- when `TENARIE_CORE_BASE_URL` uses a local tenant hostname such as `your-tenant.tenarie.local`, set `TENARIE_DOCKER_CORE_HOST_ALIAS` to that same hostname so the Docker worker resolves it back to the host machine
 - the worker resolves `TENARIE_CONTROL_TESTS_SOURCE_TOKEN` locally
 - do not store plaintext tokens in source control
 - the repository `.gitignore` keeps `.env` out of version control by default
@@ -221,6 +223,19 @@ For the compose-based runtime:
 docker compose build
 docker compose up -d redis worker-executor worker-poller
 docker compose logs -f worker-poller worker-executor
+```
+
+If your local core URL is a tenant subdomain such as
+`http://your-tenant.tenarie.local:8000`, first add this to the worker `.env`:
+
+```env
+TENARIE_DOCKER_CORE_HOST_ALIAS=your-tenant.tenarie.local
+```
+
+Then recreate the worker services:
+
+```bash
+docker compose up -d --build --force-recreate worker-executor worker-poller
 ```
 
 Or, for a quick direct run:
