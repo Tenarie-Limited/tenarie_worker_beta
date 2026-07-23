@@ -19,13 +19,48 @@ class WorkerRuntimeSettingsTests(TestCase):
             "TENARIE_WORKER_ID": "worker-1",
             "TENARIE_WORKER_CAPABILITY_KEYS": "custom_api:get_json",
         },
-        clear=False,
+        clear=True,
     )
     def test_from_env_accepts_https_tenarie_base_url(self):
         settings = WorkerRuntimeSettings.from_env()
 
         self.assertEqual(settings.tenarie_core_base_url, "https://tenant.example.com")
         self.assertFalse(settings.allow_insecure_dev_core_transport)
+        self.assertEqual(settings.heartbeat_interval_seconds, 60)
+
+    @patch.dict(
+        "os.environ",
+        {
+            "TENARIE_CORE_BASE_URL": "https://tenant.example.com",
+            "TENARIE_WORKER_API_TOKEN": "worker-token",
+            "TENARIE_WORKER_ID": "worker-1",
+            "TENARIE_WORKER_CAPABILITY_KEYS": "custom_api:get_json",
+            "TENARIE_WORKER_HEARTBEAT_INTERVAL_SECONDS": "999",
+        },
+        clear=True,
+    )
+    def test_from_env_bounds_worker_heartbeat_interval(self):
+        settings = WorkerRuntimeSettings.from_env()
+
+        self.assertEqual(settings.heartbeat_interval_seconds, 60)
+
+    @patch.dict(
+        "os.environ",
+        {
+            "TENARIE_CORE_BASE_URL": "https://tenant.example.com",
+            "TENARIE_WORKER_API_TOKEN": "worker-token",
+            "TENARIE_WORKER_ID": "worker-1",
+            "TENARIE_WORKER_CAPABILITY_KEYS": "custom_api:get_json",
+            "TENARIE_WORKER_EXECUTION_MAX_REQUESTS": "9999",
+            "TENARIE_WORKER_EXECUTION_MAX_SECONDS": "9999",
+        },
+        clear=True,
+    )
+    def test_from_env_clamps_execution_wide_budgets(self):
+        settings = WorkerRuntimeSettings.from_env()
+
+        self.assertEqual(settings.execution_max_requests, 400)
+        self.assertEqual(settings.execution_max_seconds, 600)
 
     @patch.dict(
         "os.environ",
@@ -37,7 +72,7 @@ class WorkerRuntimeSettingsTests(TestCase):
             "TENARIE_WORKER_ID": "worker-1",
             "TENARIE_WORKER_CAPABILITY_KEYS": "custom_api:get_json",
         },
-        clear=False,
+        clear=True,
     )
     def test_from_env_accepts_local_http_tenarie_base_url_in_debug_when_flagged(self):
         settings = WorkerRuntimeSettings.from_env()
@@ -57,7 +92,7 @@ class WorkerRuntimeSettingsTests(TestCase):
             "TENARIE_WORKER_ID": "worker-1",
             "TENARIE_WORKER_CAPABILITY_KEYS": "custom_api:get_json",
         },
-        clear=False,
+        clear=True,
     )
     def test_from_env_accepts_explicit_dev_http_ip_when_allowlisted(self):
         settings = WorkerRuntimeSettings.from_env()
@@ -77,7 +112,7 @@ class WorkerRuntimeSettingsTests(TestCase):
             "TENARIE_WORKER_ID": "worker-1",
             "TENARIE_WORKER_CAPABILITY_KEYS": "custom_api:get_json",
         },
-        clear=False,
+        clear=True,
     )
     def test_from_env_rejects_non_https_tenarie_base_url(self):
         with self.assertRaises(ValueError) as exc:
@@ -95,7 +130,7 @@ class WorkerRuntimeSettingsTests(TestCase):
             "TENARIE_WORKER_ID": "worker-1",
             "TENARIE_WORKER_CAPABILITY_KEYS": "custom_api:get_json",
         },
-        clear=False,
+        clear=True,
     )
     def test_from_env_rejects_remote_http_tenarie_base_url_even_in_debug(self):
         with self.assertRaises(ValueError) as exc:

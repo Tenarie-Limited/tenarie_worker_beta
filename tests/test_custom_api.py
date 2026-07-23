@@ -4,7 +4,9 @@ import base64
 import json
 import socket
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import requests
 
 from connectors.constants import (
     MAX_ITERATION_SOURCE_RECORDS_PER_STEP,
@@ -12,7 +14,11 @@ from connectors.constants import (
     MAX_OUTPUT_RECORDS_PER_STEP,
 )
 from connectors.custom_api import (
+    _ExecutionBudget,
+    _PinnedHTTPSAdapter,
+    _ResolvedDestination,
     WorkerExecutionError,
+    custom_api_execution_budget,
     execute_custom_api_execution_plan,
     execute_custom_api_get,
     execute_custom_api_linear_steps,
@@ -80,6 +86,81 @@ class _SequenceSession:
 
 
 class CustomApiExecutionTests(TestCase):
+    def test_pinned_https_adapter_connects_to_validated_ip_with_original_tls_host(self):
+        destination = _ResolvedDestination(
+            hostname="api.example.com",
+            port=443,
+            ip_address="8.8.8.8",
+        )
+        adapter = _PinnedHTTPSAdapter(destination=destination)
+        adapter.poolmanager.connection_from_host = MagicMock(return_value=object())
+        prepared_request = requests.Request(
+            "GET",
+            "https://api.example.com/findings",
+            headers={"Host": "api.example.com"},
+        ).prepare()
+
+        adapter.get_connection_with_tls_context(
+            prepared_request,
+            verify=True,
+            proxies={},
+            cert=None,
+        )
+
+        call_kwargs = adapter.poolmanager.connection_from_host.call_args.kwargs
+        self.assertEqual(call_kwargs["host"], "8.8.8.8")
+        self.assertEqual(call_kwargs["scheme"], "https")
+        self.assertEqual(call_kwargs["pool_kwargs"]["assert_hostname"], "api.example.com")
+        self.assertEqual(call_kwargs["pool_kwargs"]["server_hostname"], "api.example.com")
+        self.assertEqual(prepared_request.headers["Host"], "api.example.com")
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execution_request_budget_is_shared_across_source_calls(self, _mock_getaddrinfo):
+        session = _SequenceSession(
+            [
+                _FakeResponse(json_payload=[], content=b"[]"),
+                _FakeResponse(json_payload=[], content=b"[]"),
+            ]
+        )
+        payload = {
+            "base_url": "https://api.example.com",
+            "request": {"path": "/findings", "query_params": {}},
+            "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
+            "auth": {"mode": "none"},
+        }
+
+        with self.assertRaises(WorkerExecutionError) as exc:
+            with custom_api_execution_budget(max_requests=1, max_seconds=600):
+                execute_custom_api_get(
+                    payload,
+                    connect_timeout_seconds=5,
+                    read_timeout_seconds=30,
+                    session=session,
+                )
+                execute_custom_api_get(
+                    payload,
+                    connect_timeout_seconds=5,
+                    read_timeout_seconds=30,
+                    session=session,
+                )
+
+        self.assertEqual(exc.exception.category, "execution_request_budget_exceeded")
+        self.assertEqual(len(session.calls), 1)
+
+    @patch("connectors.custom_api.monotonic", return_value=601.0)
+    def test_execution_time_budget_fails_before_outbound_resolution(self, _mock_monotonic):
+        with self.assertRaises(WorkerExecutionError) as exc:
+            _ExecutionBudget(
+                max_requests=1,
+                max_seconds=600,
+                started_at=0.0,
+            ).reserve_request()
+
+        self.assertEqual(exc.exception.category, "execution_time_budget_exceeded")
+
     @patch(
         "connectors.custom_api.socket.getaddrinfo",
         return_value=[(None, None, None, None, ("8.8.8.8", 443))],
@@ -423,6 +504,71 @@ class CustomApiExecutionTests(TestCase):
             [(call["params"]["offset"], call["params"]["limit"]) for call in session.calls],
             [(0, 2), (2, 2)],
         )
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_page_number_continuation_returns_next_numeric_position(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _SequenceSession(
+            [
+                _FakeResponse(
+                    json_payload={"data": {"items": [{"title": "Page 4"}]}},
+                    content=b'{"data":{"items":[{"title":"Page 4"}]}}',
+                ),
+                _FakeResponse(
+                    json_payload={"data": {"items": [{"title": "Page 5"}]}},
+                    content=b'{"data":{"items":[{"title":"Page 5"}]}}',
+                ),
+            ]
+        )
+
+        result = execute_custom_api_execution_plan(
+            {
+                "base_url": "https://api.example.com",
+                "auth": {"mode": "none"},
+                "execution_plan": {
+                    "contract_version": "generic_api.v1",
+                    "execution_mode": "single_request",
+                    "steps": [
+                        {
+                            "step_key": "get_1",
+                            "step_type": "connector_get",
+                            "request": {"path": "/findings", "query_params": {}},
+                            "limits": {"timeout_seconds": 30, "max_response_bytes": 4096},
+                            "pagination": {
+                                "mode": "page_number",
+                                "page_param": "page",
+                                "start_page": 4,
+                                "max_pages": 2,
+                                "continuation": {"enabled": True, "max_partitions": 5},
+                            },
+                            "response_handling": {"records_path": "data.items"},
+                            "output_alias": "get_1",
+                        }
+                    ],
+                    "final_output_alias": "get_1",
+                    "normalization": {"mode": "records_contract_v1"},
+                },
+            },
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            session=session,
+        )
+
+        self.assertEqual(
+            result.summary["pagination"]["continuation"],
+            {
+                "request_step_key": "get_1",
+                "mode": "page_number",
+                "has_more": True,
+                "resume_value": 6,
+            },
+        )
+        self.assertEqual([call["params"]["page"] for call in session.calls], [4, 5])
 
     @patch(
         "connectors.custom_api.socket.getaddrinfo",
@@ -1385,6 +1531,7 @@ class CustomApiExecutionTests(TestCase):
         self.assertEqual(len(result.records), 2)
         self.assertEqual(result.summary["records_count"], 2)
         self.assertEqual(session.last_kwargs["url"], "https://api.example.com/findings")
+        self.assertEqual(session.last_kwargs["headers"]["Host"], "api.example.com")
         self.assertFalse(session.last_kwargs["allow_redirects"])
 
     def test_execute_custom_api_get_rejects_non_https_requests(self):
@@ -1775,6 +1922,63 @@ class CustomApiExecutionTests(TestCase):
 
         self.assertEqual(exc.exception.category, "destination_resolution_failed")
         self.assertTrue(exc.exception.retryable)
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execute_custom_api_linear_steps_reports_each_step_pagination_terminal_reason(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _SequenceSession(
+            [
+                _FakeResponse(
+                    json_payload={"data": {"items": [{"id": "one"}]}},
+                    content=b'{"data":{"items":[{"id":"one"}]}}',
+                ),
+                _FakeResponse(
+                    json_payload={"data": {"items": []}},
+                    content=b'{"data":{"items":[]}}',
+                ),
+            ]
+        )
+
+        result = execute_custom_api_linear_steps(
+            {
+                "base_url": "https://api.example.com",
+                "auth": {"mode": "none"},
+                "connector_steps": [
+                    {
+                        "step_key": "get_1",
+                        "step_type": "connector_get",
+                        "request": {"path": "/findings", "query_params": {}},
+                        "limits": {
+                            "timeout_seconds": 30,
+                            "max_response_bytes": 4096,
+                        },
+                        "pagination": {
+                            "mode": "page_number",
+                            "page_param": "page",
+                            "start_page": 1,
+                            "max_pages": 5,
+                        },
+                        "response_handling": {"records_path": "data.items"},
+                        "normalization": {},
+                        "output_alias": "get_1",
+                    }
+                ],
+                "final_output_alias": "get_1",
+            },
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            session=session,
+        )
+
+        self.assertEqual(
+            result.summary["executed_steps"][0]["pagination"]["stopped_reason"],
+            "empty_page",
+        )
 
     @patch(
         "connectors.custom_api.socket.getaddrinfo",

@@ -24,10 +24,16 @@ class ClaimedConnectorJobSummary:
     source_stream: str
     source_action: str
     capability_key: str
+    partition_index: int = 1
+    continuation_id: str = ""
 
-    def to_payload(self) -> dict[str, str]:
+    def to_payload(self) -> dict[str, Any]:
         """Serialize the claimed-job summary for Celery transport."""
-        return asdict(self)
+        payload = asdict(self)
+        if self.partition_index == 1 and not self.continuation_id:
+            payload.pop("partition_index", None)
+            payload.pop("continuation_id", None)
+        return payload
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "ClaimedConnectorJobSummary":
@@ -40,6 +46,8 @@ class ClaimedConnectorJobSummary:
             source_stream=str(payload.get("source_stream") or ""),
             source_action=str(payload.get("source_action") or ""),
             capability_key=str(payload.get("capability_key") or ""),
+            partition_index=max(1, int(payload.get("partition_index") or 1)),
+            continuation_id=str(payload.get("continuation_id") or ""),
         )
 
 
@@ -67,6 +75,37 @@ class ClaimedWorkflowPreviewRunSummary:
             scope_type=str(payload.get("scope_type") or ""),
             source_stream=str(payload.get("source_stream") or ""),
             source_action=str(payload.get("source_action") or ""),
+            capability_key=str(payload.get("capability_key") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class ClaimedProviderOperationJobSummary:
+    """Minimal short-job payload for one durable provider operation."""
+
+    job_id: str
+    provider_operation_id: str
+    workflow_execution_id: str
+    phase: str
+    sequence: int
+    capability_key: str
+
+    def to_payload(self) -> dict[str, Any]:
+        """Serialize the claimed operation job for Celery transport."""
+        return asdict(self)
+
+    @classmethod
+    def from_payload(
+        cls,
+        payload: dict[str, Any],
+    ) -> "ClaimedProviderOperationJobSummary":
+        """Rebuild one claimed operation job from a JSON-safe payload."""
+        return cls(
+            job_id=str(payload.get("job_id") or ""),
+            provider_operation_id=str(payload.get("provider_operation_id") or ""),
+            workflow_execution_id=str(payload.get("workflow_execution_id") or ""),
+            phase=str(payload.get("phase") or ""),
+            sequence=max(1, int(payload.get("sequence") or 1)),
             capability_key=str(payload.get("capability_key") or ""),
         )
 
@@ -126,6 +165,8 @@ class TenarieCoreClient:
                 source_stream=str(job.get("source_stream") or ""),
                 source_action=str(job.get("source_action") or ""),
                 capability_key=str(job.get("capability_key") or ""),
+                partition_index=max(1, int(job.get("partition_index") or 1)),
+                continuation_id=str(job.get("continuation_id") or ""),
             )
             for job in jobs
         ]
@@ -139,6 +180,45 @@ class TenarieCoreClient:
         )
         if not isinstance(payload, dict):
             raise ValueError("Connector job config response must be a JSON object.")
+        return payload
+
+    def claim_provider_operation_jobs(
+        self,
+        *,
+        worker_id: str,
+        capability_keys: list[str],
+        max_jobs: int,
+    ) -> list[ClaimedProviderOperationJobSummary]:
+        """Claim short jobs that advance durable provider operations."""
+        payload = self._request_json(
+            "post",
+            "/api/v1/workflows/provider-operation-jobs/claim/",
+            json={
+                "worker_id": worker_id,
+                "capability_keys": capability_keys,
+                "max_jobs": max_jobs,
+            },
+        )
+        jobs = payload.get("jobs", []) if isinstance(payload, dict) else []
+        return [
+            ClaimedProviderOperationJobSummary.from_payload(job)
+            for job in jobs
+        ]
+
+    def fetch_provider_operation_job_config(
+        self,
+        *,
+        job_id: str,
+        worker_id: str,
+    ) -> dict[str, Any]:
+        """Fetch approved configuration for one operation phase."""
+        payload = self._request_json(
+            "get",
+            f"/api/v1/workflows/provider-operation-jobs/{job_id}/config/",
+            params={"worker_id": worker_id},
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Provider operation config response must be an object.")
         return payload
 
     def claim_preview_runs(
@@ -228,6 +308,28 @@ class TenarieCoreClient:
             raise ValueError("Preview heartbeat response must be a JSON object.")
         return payload
 
+    def send_provider_operation_heartbeat(
+        self,
+        *,
+        job_id: str,
+        worker_id: str,
+        message: str,
+        metrics: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Renew the lease for one provider-operation job."""
+        payload = self._request_json(
+            "post",
+            f"/api/v1/workflows/provider-operation-jobs/{job_id}/heartbeat/",
+            json={
+                "worker_id": worker_id,
+                "message": message,
+                "metrics": metrics,
+            },
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Provider operation heartbeat response must be an object.")
+        return payload
+
     def submit_result(
         self,
         *,
@@ -278,6 +380,30 @@ class TenarieCoreClient:
         )
         if not isinstance(payload, dict):
             raise ValueError("Preview result response must be a JSON object.")
+        return payload
+
+    def submit_provider_operation_result(
+        self,
+        *,
+        job_id: str,
+        worker_id: str,
+        status: str,
+        output: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Submit metadata-only output for one provider-operation phase."""
+        payload = self._request_json(
+            "put",
+            f"/api/v1/workflows/provider-operation-jobs/{job_id}/result/",
+            json={
+                "worker_id": worker_id,
+                "status": status,
+                "output": output or {},
+                "error": error or {},
+            },
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Provider operation result response must be an object.")
         return payload
 
     def _request_json(

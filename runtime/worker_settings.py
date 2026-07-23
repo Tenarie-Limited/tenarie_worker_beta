@@ -10,6 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 
+from connectors.constants import (
+    DEFAULT_EXECUTION_MAX_REQUESTS,
+    DEFAULT_EXECUTION_MAX_SECONDS,
+    HARD_EXECUTION_MAX_REQUESTS,
+    HARD_EXECUTION_MAX_SECONDS,
+)
+
 from .core_url_policy import validate_tenarie_core_base_url
 
 
@@ -30,6 +37,9 @@ class WorkerRuntimeSettings:
     heartbeat_message: str
     connect_timeout_seconds: int
     read_timeout_seconds: int
+    execution_max_requests: int = DEFAULT_EXECUTION_MAX_REQUESTS
+    execution_max_seconds: int = DEFAULT_EXECUTION_MAX_SECONDS
+    heartbeat_interval_seconds: int = 60
     allow_insecure_dev_core_transport: bool = False
     insecure_dev_core_hosts: list[str] = field(default_factory=list)
 
@@ -92,6 +102,18 @@ class WorkerRuntimeSettings:
             heartbeat_message=str(
                 os.getenv("TENARIE_WORKER_HEARTBEAT_MESSAGE", "Worker started job")
             ).strip(),
+            heartbeat_interval_seconds=max(
+                10,
+                min(
+                    int(
+                        os.getenv(
+                            "TENARIE_WORKER_HEARTBEAT_INTERVAL_SECONDS",
+                            "60",
+                        )
+                    ),
+                    60,
+                ),
+            ),
             connect_timeout_seconds=max(
                 1,
                 int(os.getenv("TENARIE_WORKER_CONNECT_TIMEOUT_SECONDS", "5")),
@@ -99,6 +121,30 @@ class WorkerRuntimeSettings:
             read_timeout_seconds=max(
                 1,
                 int(os.getenv("TENARIE_WORKER_READ_TIMEOUT_SECONDS", "30")),
+            ),
+            execution_max_requests=max(
+                1,
+                min(
+                    int(
+                        os.getenv(
+                            "TENARIE_WORKER_EXECUTION_MAX_REQUESTS",
+                            str(DEFAULT_EXECUTION_MAX_REQUESTS),
+                        )
+                    ),
+                    HARD_EXECUTION_MAX_REQUESTS,
+                ),
+            ),
+            execution_max_seconds=max(
+                1,
+                min(
+                    int(
+                        os.getenv(
+                            "TENARIE_WORKER_EXECUTION_MAX_SECONDS",
+                            str(DEFAULT_EXECUTION_MAX_SECONDS),
+                        )
+                    ),
+                    HARD_EXECUTION_MAX_SECONDS,
+                ),
             ),
             insecure_dev_core_hosts=insecure_dev_core_hosts,
         )

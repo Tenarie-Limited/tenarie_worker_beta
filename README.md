@@ -32,14 +32,18 @@ own approved API services while they maintain a valid Tenarie license.
 
 ## Current status
 
-The current proven slice is intentionally narrow and production-minded:
+The current proven slice is intentionally narrow and security-focused:
 
 - supported capabilities:
   - `custom_api:get_json`
   - `custom_api:linear_steps`
+  - `synthetic_async:v1` for controlled durable-operation lifecycle validation
 - supported destination families:
+  - `assets:create_or_reuse`
+  - `risks:create_or_reuse`
   - `tasks:create`
   - `vulnerabilities:create`
+  - `control_test_results:append`
 - supported execution model:
   - outbound `https://` source calls only
   - worker callback to Tenarie over `https://` in normal operation
@@ -54,12 +58,19 @@ What this worker now does well:
 - allows a narrow debug-only `http://` exception for local worker-to-core development through loopback or one explicit dev host/IP allowlist
 - handles malformed upstream `Content-Length` headers safely
 - uses graceful shutdown and bounded retry backoff in the long-running polling commands
+- renews the Core-side Connector-job lease every 60 seconds while a provider
+  request or execution plan is active
+- claims short submit/status/download/normalize jobs for Core-owned durable
+  provider operations and returns metadata-only summaries without sleeping
+  between provider polls
 
 What is intentionally still deferred:
 
-- compose resource limits and filesystem tightening
 - external secret backend integration such as Vault
 - provider SDK families beyond the current `custom_api` runtime
+- production provider adapters for Tenable exports, Snyk Tests, or other
+  asynchronous APIs; the synthetic capability is not enabled by default and is
+  not a provider support claim
 
 ## Beta and responsibility notice
 
@@ -97,6 +108,11 @@ Required settings:
 - `TENARIE_WORKER_ID`
 - `TENARIE_WORKER_CAPABILITY_KEYS`
 
+Worker lease setting:
+
+- `TENARIE_WORKER_HEARTBEAT_INTERVAL_SECONDS` defaults to 60 and is bounded to
+  10 through 60 seconds. Keep it below Core's Connector-job lease duration.
+
 Recommended Django settings:
 
 - `DJANGO_DEBUG=False` for production
@@ -110,6 +126,22 @@ Local development convenience:
 
 The example env file is at [`env.example`](./env.example).
 Keep your real `.env` local only; this repository includes a service-local [`.gitignore`](./.gitignore) so it is not committed by default.
+
+### Controlled synthetic lifecycle validation
+
+`synthetic_async:v1` is excluded from the example worker's active capability
+list. For a bounded P5 validation exercise only, append it explicitly:
+
+```env
+TENARIE_WORKER_CAPABILITY_KEYS=custom_api:get_json,custom_api:linear_steps,synthetic_async:v1
+```
+
+Core must independently enable `WORKFLOW_SYNTHETIC_ASYNC_VALIDATION_ENABLED`
+and an operator must launch a run with the guarded
+`start_synthetic_provider_operation` management command. The synthetic adapter
+does not call the selected Workflow's provider or destination actions and does
+not represent support for a provider integration. Remove the capability and
+disable the Core setting when the validation exercise is complete.
 
 ## Local setup
 
@@ -180,6 +212,27 @@ Focused entry points:
 ## Docker and compose
 
 The bundled customer-hosted stack lives in [compose.yaml](./compose.yaml).
+
+The example stack runs the worker and Redis without Linux capabilities, with a
+read-only root filesystem, bounded temporary filesystems, process/CPU/memory
+ceilings, executor concurrency of two, and prefetch of one. The Python base and
+Redis references are pinned by immutable digest, and the local worker image
+uses an explicit beta tag. Production release automation must replace that
+local tag with the approved published worker-image digest.
+
+Every normal or preview source execution has two worker-wide limits in addition
+to the per-step limits in its Workflow: no more than 400 outbound provider
+requests, including OAuth token requests, and no more than 600 seconds. Lower
+operator values are accepted through
+`TENARIE_WORKER_EXECUTION_MAX_REQUESTS` and
+`TENARIE_WORKER_EXECUTION_MAX_SECONDS`; higher values are clamped. Celery also
+uses 660-second soft and 720-second hard task limits as process-level backstops.
+
+The production outbound transport does not use environment proxy variables. It
+resolves and validates every HTTPS destination, connects to one address from
+that exact result, and preserves the original hostname for the HTTP Host header,
+TLS SNI, and certificate verification. Configure network-level egress controls
+as defense in depth.
 
 Services:
 

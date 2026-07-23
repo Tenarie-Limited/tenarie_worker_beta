@@ -1,7 +1,7 @@
 x-worker-common: &worker-common
   build:
     context: .
-  image: tenarie-connector-worker:latest
+  image: tenarie-connector-worker:0.1.1-beta
   env_file:
     - .env
   extra_hosts:
@@ -10,12 +10,18 @@ x-worker-common: &worker-common
   stop_grace_period: 30s
   security_opt:
     - no-new-privileges:true
+  cap_drop:
+    - ALL
+  read_only: true
+  pids_limit: 128
+  mem_limit: 768m
+  cpus: 1.0
   tmpfs:
-    - /tmp
+    - /tmp:rw,noexec,nosuid,size=64m
 
 services:
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
     env_file:
       - .env
     command:
@@ -25,6 +31,14 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    pids_limit: 64
+    mem_limit: 512m
+    cpus: 0.5
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
     volumes:
       - redis-data:/data
     healthcheck:
@@ -49,7 +63,7 @@ services:
 
   worker-executor:
     <<: *worker-common
-    command: ["celery", "-A", "config.celery", "worker", "-l", "info"]
+    command: ["celery", "-A", "config.celery", "worker", "-l", "info", "--concurrency=${TENARIE_WORKER_EXECUTOR_CONCURRENCY:-2}", "--prefetch-multiplier=1"]
     depends_on:
       redis:
         condition: service_healthy

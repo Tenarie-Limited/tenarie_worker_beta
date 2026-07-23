@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -11,12 +13,15 @@ import json
 import os
 import re
 import socket
+from time import monotonic
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from .constants import (
+    MAX_CONTINUATION_PARTITIONS_PER_EXECUTION,
     MAX_ITERATION_SOURCE_RECORDS_PER_STEP,
     MAX_OAUTH_TOKEN_RESPONSE_BYTES,
     MAX_OUTPUT_RECORDS_PER_STEP,
@@ -31,9 +36,13 @@ VARIABLE_TOKEN_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 ENVIRONMENT_REFERENCE_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{1,254}$")
 GENERIC_API_EXECUTION_PLAN_CONTRACT_VERSION = "generic_api.v1"
 _MISSING = object()
+_ACTIVE_EXECUTION_BUDGET: ContextVar["_ExecutionBudget | None"] = ContextVar(
+    "active_custom_api_execution_budget",
+    default=None,
+)
 
 
-@dataclass(frozen=True)
+@dataclass
 class WorkerExecutionError(Exception):
     """Structured execution error for worker result callbacks."""
 
@@ -68,6 +77,114 @@ class _JsonRequestResult:
     payload: Any
     status_code: int
     response_hash: str
+
+
+@dataclass
+class _ExecutionBudget:
+    """Track one worker execution's elapsed time and outbound requests."""
+
+    max_requests: int
+    max_seconds: int
+    started_at: float = field(default_factory=monotonic)
+    requests_started: int = 0
+
+    def check_time(self) -> None:
+        """Fail once the monotonic execution deadline has been reached."""
+        if monotonic() - self.started_at >= self.max_seconds:
+            raise WorkerExecutionError(
+                category="execution_time_budget_exceeded",
+                message="Connector execution exceeded its time budget.",
+                retryable=False,
+                details={"max_seconds": self.max_seconds},
+            )
+
+    def reserve_request(self) -> None:
+        """Reserve one outbound provider request before DNS resolution begins."""
+        self.check_time()
+        if self.requests_started >= self.max_requests:
+            raise WorkerExecutionError(
+                category="execution_request_budget_exceeded",
+                message="Connector execution exceeded its request budget.",
+                retryable=False,
+                details={"max_requests": self.max_requests},
+            )
+        self.requests_started += 1
+
+    def clamp_timeout(self, timeout_seconds: int) -> float:
+        """Return a request timeout that cannot exceed the remaining budget."""
+        self.check_time()
+        remaining_seconds = self.max_seconds - (monotonic() - self.started_at)
+        return max(0.1, min(float(timeout_seconds), remaining_seconds))
+
+
+@contextmanager
+def custom_api_execution_budget(*, max_requests: int, max_seconds: int):
+    """Apply one shared budget across every request in a source execution."""
+    budget = _ExecutionBudget(
+        max_requests=max(1, int(max_requests)),
+        max_seconds=max(1, int(max_seconds)),
+    )
+    token = _ACTIVE_EXECUTION_BUDGET.set(budget)
+    try:
+        yield budget
+        budget.check_time()
+    finally:
+        _ACTIVE_EXECUTION_BUDGET.reset(token)
+
+
+@dataclass(frozen=True)
+class _ResolvedDestination:
+    """Validated host identity and one pinned public connection address."""
+
+    hostname: str
+    port: int
+    ip_address: str
+
+
+class _PinnedHTTPSAdapter(HTTPAdapter):
+    """Connect to one validated IP while preserving HTTPS hostname identity."""
+
+    def __init__(self, *, destination: _ResolvedDestination) -> None:
+        self.destination = destination
+        super().__init__()
+
+    def get_connection_with_tls_context(
+        self,
+        request,
+        verify,
+        proxies=None,
+        cert=None,
+    ):
+        """Return a pool bound to the validated IP and original TLS hostname."""
+        parsed = urlparse(str(request.url or ""))
+        request_host = str(parsed.hostname or "").strip().lower()
+        request_port = parsed.port or 443
+        if (
+            parsed.scheme.lower() != "https"
+            or request_host != self.destination.hostname
+            or request_port != self.destination.port
+        ):
+            raise requests.exceptions.InvalidURL(
+                "Pinned connector transport received an unexpected destination."
+            )
+
+        _host_params, pool_kwargs = self.build_connection_pool_key_attributes(
+            request,
+            verify,
+            cert,
+        )
+        pool_kwargs.update(
+            {
+                "assert_hostname": self.destination.hostname,
+                "server_hostname": self.destination.hostname,
+            }
+        )
+        return self.poolmanager.connection_from_host(
+            host=self.destination.ip_address,
+            port=self.destination.port,
+            scheme="https",
+            pool_kwargs=pool_kwargs,
+        )
 
 
 def _raise_step_record_limit_exceeded(*, details: dict[str, Any]) -> None:
@@ -351,6 +468,12 @@ def execute_custom_api_linear_steps(
                     and step_result.summary.get("iteration")
                     else {}
                 ),
+                **(
+                    {"pagination": step_result.summary.get("pagination", {})}
+                    if isinstance(step_result.summary.get("pagination"), dict)
+                    and step_result.summary.get("pagination")
+                    else {}
+                ),
             }
         )
         step_hashes.append(
@@ -539,6 +662,49 @@ def _build_request_url(*, base_url: str, path: str) -> str:
     return request_url
 
 
+def _normalize_numeric_continuation_config(
+    *, pagination: dict[str, Any], pagination_mode: str, step_key: str
+) -> dict[str, Any]:
+    """Validate the worker-visible numeric continuation marker."""
+    continuation = pagination.get("continuation", {}) or {}
+    if not isinstance(continuation, dict):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker pagination continuation must be a JSON object.",
+            retryable=False,
+            details={"step_key": step_key},
+        )
+    if not continuation:
+        return {}
+    if continuation.get("enabled") is not True or pagination_mode not in {
+        "page_number",
+        "offset_limit",
+    }:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker continuation supports enabled page-number or offset-limit pagination only.",
+            retryable=False,
+            details={"step_key": step_key, "pagination_mode": pagination_mode},
+        )
+    try:
+        max_partitions = int(continuation.get("max_partitions") or 0)
+    except (TypeError, ValueError) as exc:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker continuation max_partitions must be numeric.",
+            retryable=False,
+            details={"step_key": step_key},
+        ) from exc
+    if max_partitions < 2 or max_partitions > MAX_CONTINUATION_PARTITIONS_PER_EXECUTION:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker continuation max_partitions is outside the supported bounds.",
+            retryable=False,
+            details={"step_key": step_key},
+        )
+    return {"enabled": True}
+
+
 def _execute_custom_api_request(
     *,
     method: str,
@@ -571,6 +737,11 @@ def _execute_custom_api_request(
         step_key=step_key,
     )
     pagination_mode = str(normalized_pagination.get("mode") or "").strip()
+    continuation = _normalize_numeric_continuation_config(
+        pagination=normalized_pagination,
+        pagination_mode=pagination_mode,
+        step_key=step_key,
+    )
     if pagination_mode == "page_number":
         try:
             start_page = int(normalized_pagination.get("start_page") or 1)
@@ -596,6 +767,7 @@ def _execute_custom_api_request(
             page_param=str(normalized_pagination.get("page_param") or "").strip(),
             start_page=start_page,
             max_pages=max_pages,
+            continuation=continuation,
             connect_timeout_seconds=connect_timeout_seconds,
             timeout_seconds=timeout_seconds,
             session=session,
@@ -628,6 +800,7 @@ def _execute_custom_api_request(
             start_offset=start_offset,
             page_size=page_size,
             max_pages=max_pages,
+            continuation=continuation,
             connect_timeout_seconds=connect_timeout_seconds,
             timeout_seconds=timeout_seconds,
             session=session,
@@ -819,14 +992,17 @@ def _perform_json_request_to_url(
     session: requests.Session | None = None,
 ) -> _JsonRequestResult:
     """Execute one outbound request to one fully resolved URL."""
-    _validate_destination_url(request_url)
-    transport = session or requests.Session()
+    _reserve_execution_request()
+    destination = _validate_destination_url(request_url)
     headers = _build_auth_headers(
         auth_payload,
         connect_timeout_seconds=connect_timeout_seconds,
         timeout_seconds=timeout_seconds,
-        session=transport,
+        session=session,
     )
+    headers["Host"] = _destination_host_header(destination)
+    effective_connect_timeout = _clamp_execution_timeout(connect_timeout_seconds)
+    effective_read_timeout = _clamp_execution_timeout(timeout_seconds)
 
     request_kwargs = {
         "params": _apply_auth_query_params(
@@ -834,64 +1010,70 @@ def _perform_json_request_to_url(
             auth_payload=auth_payload,
         ),
         "headers": headers,
-        "timeout": (connect_timeout_seconds, timeout_seconds),
+        "timeout": (effective_connect_timeout, effective_read_timeout),
         "allow_redirects": False,
         "stream": True,
     }
-    if method.upper() == "GET":
-        response = transport.get(request_url, **request_kwargs)
-    elif method.upper() == "POST":
-        response = transport.post(request_url, json=body_json or {}, **request_kwargs)
-    else:
-        raise WorkerExecutionError(
-            category="invalid_request_configuration",
-            message="Worker connector step uses an unsupported HTTP method.",
-            retryable=False,
-        )
-
-    try:
-        _raise_for_error_response(response)
-
-        content_length = _parse_content_length_header(response.headers.get("Content-Length"))
-        if content_length is not None and content_length > max_response_bytes:
+    with _destination_transport(
+        request_url=request_url,
+        destination=destination,
+        session=session,
+    ) as transport:
+        if method.upper() == "GET":
+            response = transport.get(request_url, **request_kwargs)
+        elif method.upper() == "POST":
+            response = transport.post(request_url, json=body_json or {}, **request_kwargs)
+        else:
             raise WorkerExecutionError(
-                category="response_too_large",
-                message="Remote API response exceeded the configured size limit.",
+                category="invalid_request_configuration",
+                message="Worker connector step uses an unsupported HTTP method.",
                 retryable=False,
             )
 
-        content_type = str(response.headers.get("Content-Type") or "").lower()
-        if "application/json" not in content_type:
-            raise WorkerExecutionError(
-                category="invalid_response_content_type",
-                message="Remote API response must be JSON.",
-                retryable=False,
-                details={"content_type": content_type},
-            )
-
-        response_bytes = _read_bounded_response_bytes(
-            response=response,
-            max_response_bytes=max_response_bytes,
-        )
         try:
-            payload = json.loads(response_bytes)
-        except json.JSONDecodeError as exc:
-            raise WorkerExecutionError(
-                category="invalid_response_json",
-                message="Remote API response could not be parsed as JSON.",
-                retryable=False,
-            ) from exc
+            _raise_for_error_response(response)
 
-        response_hash = sha256(response_bytes).hexdigest()
-        return _JsonRequestResult(
-            payload=payload,
-            status_code=response.status_code,
-            response_hash=response_hash,
-        )
-    finally:
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
+            content_length = _parse_content_length_header(response.headers.get("Content-Length"))
+            if content_length is not None and content_length > max_response_bytes:
+                raise WorkerExecutionError(
+                    category="response_too_large",
+                    message="Remote API response exceeded the configured size limit.",
+                    retryable=False,
+                )
+
+            content_type = str(response.headers.get("Content-Type") or "").lower()
+            if "application/json" not in content_type:
+                raise WorkerExecutionError(
+                    category="invalid_response_content_type",
+                    message="Remote API response must be JSON.",
+                    retryable=False,
+                    details={"content_type": content_type},
+                )
+
+            response_bytes = _read_bounded_response_bytes(
+                response=response,
+                max_response_bytes=max_response_bytes,
+            )
+            try:
+                payload = json.loads(response_bytes)
+            except json.JSONDecodeError as exc:
+                raise WorkerExecutionError(
+                    category="invalid_response_json",
+                    message="Remote API response could not be parsed as JSON.",
+                    retryable=False,
+                ) from exc
+
+            _check_execution_time()
+            response_hash = sha256(response_bytes).hexdigest()
+            return _JsonRequestResult(
+                payload=payload,
+                status_code=response.status_code,
+                response_hash=response_hash,
+            )
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
 
 
 def _execute_page_number_paginated_request(
@@ -910,6 +1092,7 @@ def _execute_page_number_paginated_request(
     page_param: str,
     start_page: int,
     max_pages: int,
+    continuation: dict[str, Any],
     connect_timeout_seconds: int,
     timeout_seconds: int,
     session: requests.Session | None = None,
@@ -986,6 +1169,18 @@ def _execute_page_number_paginated_request(
                 "max_pages": max_pages,
                 "pages_fetched": pages_fetched,
                 "stopped_reason": stopped_reason,
+                **(
+                    {
+                        "continuation": {
+                            "request_step_key": step_key,
+                            "mode": "page_number",
+                            "has_more": stopped_reason == "max_pages_reached",
+                            "resume_value": start_page + pages_fetched,
+                        }
+                    }
+                    if continuation
+                    else {}
+                ),
             },
         },
         response_hash=_combine_response_hashes(page_hashes),
@@ -1010,6 +1205,7 @@ def _execute_offset_limit_paginated_request(
     start_offset: int,
     page_size: int,
     max_pages: int,
+    continuation: dict[str, Any],
     connect_timeout_seconds: int,
     timeout_seconds: int,
     session: requests.Session | None = None,
@@ -1099,6 +1295,18 @@ def _execute_offset_limit_paginated_request(
                 "max_pages": max_pages,
                 "pages_fetched": pages_fetched,
                 "stopped_reason": stopped_reason,
+                **(
+                    {
+                        "continuation": {
+                            "request_step_key": step_key,
+                            "mode": "offset_limit",
+                            "has_more": stopped_reason == "max_pages_reached",
+                            "resume_value": start_offset + (pages_fetched * page_size),
+                        }
+                    }
+                    if continuation
+                    else {}
+                ),
             },
         },
         response_hash=_combine_response_hashes(page_hashes),
@@ -1665,6 +1873,7 @@ def _read_bounded_response_bytes(
     """Read one streamed response body without exceeding the configured byte cap."""
     response_bytes = bytearray()
     for chunk in response.iter_content(chunk_size=65536):
+        _check_execution_time()
         if not chunk:
             continue
         response_bytes.extend(chunk)
@@ -1674,6 +1883,7 @@ def _read_bounded_response_bytes(
                 message="Remote API response exceeded the configured size limit.",
                 retryable=False,
             )
+    _check_execution_time()
     return bytes(response_bytes)
 
 
@@ -1797,7 +2007,7 @@ def _build_auth_headers(
     *,
     connect_timeout_seconds: int,
     timeout_seconds: int,
-    session: requests.Session,
+    session: requests.Session | None,
 ) -> dict[str, str]:
     """Return the outbound auth headers for one worker request."""
     auth_strategy = _get_auth_strategy(auth_payload)
@@ -1936,7 +2146,7 @@ def _resolve_oauth2_client_credentials_access_token(
     public_config: dict[str, Any],
     connect_timeout_seconds: int,
     timeout_seconds: int,
-    session: requests.Session,
+    session: requests.Session | None,
 ) -> str:
     """Resolve one OAuth2 client-credentials access token from the token endpoint."""
     token_url = str(public_config.get("token_url") or "").strip()
@@ -1946,7 +2156,8 @@ def _resolve_oauth2_client_credentials_access_token(
             message="OAuth2 client credentials auth requires a token URL.",
             retryable=False,
         )
-    _validate_destination_url(token_url)
+    _reserve_execution_request()
+    destination = _validate_destination_url(token_url)
 
     form_data = {
         "grant_type": "client_credentials",
@@ -1963,78 +2174,88 @@ def _resolve_oauth2_client_credentials_access_token(
     if audience:
         form_data["audience"] = audience
 
-    response = session.post(
-        token_url,
-        data=form_data,
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/x-www-form-urlencoded",
-        },
-        timeout=(connect_timeout_seconds, timeout_seconds),
-        allow_redirects=False,
-        stream=True,
-    )
-    try:
-        if response.status_code in {400, 401, 403}:
-            raise WorkerExecutionError(
-                category="source_authentication_failed",
-                message=f"OAuth2 token endpoint returned HTTP {response.status_code}.",
-                retryable=False,
-                details={"http_status": response.status_code},
-            )
-        if response.status_code >= 400:
-            raise WorkerExecutionError(
-                category="remote_api_error",
-                message=f"OAuth2 token endpoint returned HTTP {response.status_code}.",
-                retryable=False,
-                details={"http_status": response.status_code},
-            )
-
-        content_length = _parse_content_length_header(response.headers.get("Content-Length"))
-        if (
-            content_length is not None
-            and content_length > MAX_OAUTH_TOKEN_RESPONSE_BYTES
-        ):
-            raise WorkerExecutionError(
-                category="response_too_large",
-                message="OAuth2 token endpoint response exceeded the configured size limit.",
-                retryable=False,
-            )
-
-        content_type = str(response.headers.get("Content-Type") or "").lower()
-        if "application/json" not in content_type:
-            raise WorkerExecutionError(
-                category="invalid_response_content_type",
-                message="OAuth2 token endpoint response must be JSON.",
-                retryable=False,
-                details={"content_type": content_type},
-            )
-
-        response_bytes = _read_bounded_response_bytes(
-            response=response,
-            max_response_bytes=MAX_OAUTH_TOKEN_RESPONSE_BYTES,
+    with _destination_transport(
+        request_url=token_url,
+        destination=destination,
+        session=session,
+    ) as transport:
+        response = transport.post(
+            token_url,
+            data=form_data,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Host": _destination_host_header(destination),
+            },
+            timeout=(
+                _clamp_execution_timeout(connect_timeout_seconds),
+                _clamp_execution_timeout(timeout_seconds),
+            ),
+            allow_redirects=False,
+            stream=True,
         )
         try:
-            payload = json.loads(response_bytes)
-        except json.JSONDecodeError as exc:
-            raise WorkerExecutionError(
-                category="remote_response_invalid",
-                message="OAuth2 token endpoint returned invalid JSON.",
-                retryable=False,
-            ) from exc
+            if response.status_code in {400, 401, 403}:
+                raise WorkerExecutionError(
+                    category="source_authentication_failed",
+                    message=f"OAuth2 token endpoint returned HTTP {response.status_code}.",
+                    retryable=False,
+                    details={"http_status": response.status_code},
+                )
+            if response.status_code >= 400:
+                raise WorkerExecutionError(
+                    category="remote_api_error",
+                    message=f"OAuth2 token endpoint returned HTTP {response.status_code}.",
+                    retryable=False,
+                    details={"http_status": response.status_code},
+                )
 
-        access_token = str((payload or {}).get("access_token") or "").strip()
-        if not access_token:
-            raise WorkerExecutionError(
-                category="remote_response_invalid",
-                message="OAuth2 token endpoint response did not include access_token.",
-                retryable=False,
+            content_length = _parse_content_length_header(response.headers.get("Content-Length"))
+            if (
+                content_length is not None
+                and content_length > MAX_OAUTH_TOKEN_RESPONSE_BYTES
+            ):
+                raise WorkerExecutionError(
+                    category="response_too_large",
+                    message="OAuth2 token endpoint response exceeded the configured size limit.",
+                    retryable=False,
+                )
+
+            content_type = str(response.headers.get("Content-Type") or "").lower()
+            if "application/json" not in content_type:
+                raise WorkerExecutionError(
+                    category="invalid_response_content_type",
+                    message="OAuth2 token endpoint response must be JSON.",
+                    retryable=False,
+                    details={"content_type": content_type},
+                )
+
+            response_bytes = _read_bounded_response_bytes(
+                response=response,
+                max_response_bytes=MAX_OAUTH_TOKEN_RESPONSE_BYTES,
             )
-        return access_token
-    finally:
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
+            try:
+                payload = json.loads(response_bytes)
+            except json.JSONDecodeError as exc:
+                raise WorkerExecutionError(
+                    category="remote_response_invalid",
+                    message="OAuth2 token endpoint returned invalid JSON.",
+                    retryable=False,
+                ) from exc
+
+            access_token = str((payload or {}).get("access_token") or "").strip()
+            if not access_token:
+                raise WorkerExecutionError(
+                    category="remote_response_invalid",
+                    message="OAuth2 token endpoint response did not include access_token.",
+                    retryable=False,
+                )
+            _check_execution_time()
+            return access_token
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
 
 
 def _normalize_environment_reference_key(reference_key: Any, *, binding_key: str) -> str:
@@ -2057,8 +2278,8 @@ def _normalize_environment_reference_key(reference_key: Any, *, binding_key: str
     return normalized_reference_key
 
 
-def _validate_destination_url(request_url: str) -> None:
-    """Fail closed when a request URL violates the outbound safety contract."""
+def _validate_destination_url(request_url: str) -> _ResolvedDestination:
+    """Validate a URL and return one public address for connection pinning."""
     parsed = urlparse(request_url)
     if parsed.scheme.lower() != "https":
         raise WorkerExecutionError(
@@ -2088,8 +2309,13 @@ def _validate_destination_url(request_url: str) -> None:
         )
 
     try:
-        _validate_public_ip(ipaddress.ip_address(host))
-        return
+        literal_ip = ipaddress.ip_address(host)
+        _validate_public_ip(literal_ip)
+        return _ResolvedDestination(
+            hostname=host,
+            port=parsed.port or 443,
+            ip_address=str(literal_ip),
+        )
     except ValueError:
         pass
 
@@ -2102,9 +2328,84 @@ def _validate_destination_url(request_url: str) -> None:
             retryable=True,
         ) from exc
 
+    resolved_addresses: list[str] = []
     for entry in address_info:
-        resolved_ip = entry[4][0]
-        _validate_public_ip(ipaddress.ip_address(resolved_ip))
+        resolved_ip = str(entry[4][0]).strip()
+        normalized_ip = ipaddress.ip_address(resolved_ip)
+        _validate_public_ip(normalized_ip)
+        canonical_ip = str(normalized_ip)
+        if canonical_ip not in resolved_addresses:
+            resolved_addresses.append(canonical_ip)
+
+    if not resolved_addresses:
+        raise WorkerExecutionError(
+            category="destination_resolution_failed",
+            message="Worker could not resolve the request host.",
+            retryable=True,
+        )
+
+    return _ResolvedDestination(
+        hostname=host,
+        port=parsed.port or 443,
+        ip_address=resolved_addresses[0],
+    )
+
+
+@contextmanager
+def _destination_transport(
+    *,
+    request_url: str,
+    destination: _ResolvedDestination,
+    session: requests.Session | None,
+):
+    """Yield an injected test transport or a production DNS-pinned session."""
+    del request_url
+    if session is not None:
+        yield session
+        return
+
+    transport = requests.Session()
+    transport.trust_env = False
+    transport.mount(
+        "https://",
+        _PinnedHTTPSAdapter(destination=destination),
+    )
+    try:
+        yield transport
+    finally:
+        transport.close()
+
+
+def _destination_host_header(destination: _ResolvedDestination) -> str:
+    """Return the original destination authority for the HTTP Host header."""
+    hostname = destination.hostname
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+    if destination.port == 443:
+        return hostname
+    return f"{hostname}:{destination.port}"
+
+
+def _reserve_execution_request() -> None:
+    """Reserve one request from the active execution-wide budget, when set."""
+    budget = _ACTIVE_EXECUTION_BUDGET.get()
+    if budget is not None:
+        budget.reserve_request()
+
+
+def _check_execution_time() -> None:
+    """Fail when the active execution-wide monotonic deadline has elapsed."""
+    budget = _ACTIVE_EXECUTION_BUDGET.get()
+    if budget is not None:
+        budget.check_time()
+
+
+def _clamp_execution_timeout(timeout_seconds: int) -> float:
+    """Clamp one socket timeout to the active execution's remaining time."""
+    budget = _ACTIVE_EXECUTION_BUDGET.get()
+    if budget is None:
+        return float(timeout_seconds)
+    return budget.clamp_timeout(timeout_seconds)
 
 
 def _validate_public_ip(ip_address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:

@@ -4,18 +4,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+from threading import Event, Thread
 from typing import Callable
 
 import requests
 
 from connectors.custom_api import (
     WorkerExecutionError,
+    custom_api_execution_budget,
     execute_custom_api_execution_plan,
     execute_custom_api_get,
     execute_custom_api_linear_steps,
 )
+from connectors.synthetic_async import execute_synthetic_provider_operation
 from tenarie_client.client import (
     ClaimedConnectorJobSummary,
+    ClaimedProviderOperationJobSummary,
     ClaimedWorkflowPreviewRunSummary,
     TenarieCoreClient,
 )
@@ -54,7 +58,12 @@ def process_claim_cycle(
         capability_keys=settings.capability_keys,
         max_runs=settings.max_jobs,
     )
-    if not claimed_jobs and not claimed_preview_runs:
+    claimed_provider_jobs = runtime_client.claim_provider_operation_jobs(
+        worker_id=settings.worker_id,
+        capability_keys=settings.capability_keys,
+        max_jobs=settings.max_jobs,
+    )
+    if not claimed_jobs and not claimed_preview_runs and not claimed_provider_jobs:
         return WorkerCycleResult(
             claimed_count=0,
             dispatched_count=0,
@@ -108,8 +117,29 @@ def process_claim_cycle(
                 continue
             succeeded_count += 1
 
+    for provider_job in claimed_provider_jobs:
+        try:
+            succeeded = process_claimed_provider_operation_job(
+                job=provider_job,
+                settings=settings,
+                client=runtime_client,
+            )
+        except Exception:
+            logger.exception(
+                "Unexpected worker failure while processing provider operation",
+                extra={"job_id": provider_job.job_id, "worker_id": settings.worker_id},
+            )
+            error_count += 1
+        else:
+            if succeeded:
+                succeeded_count += 1
+            else:
+                error_count += 1
+
     return WorkerCycleResult(
-        claimed_count=len(claimed_jobs) + len(claimed_preview_runs),
+        claimed_count=(
+            len(claimed_jobs) + len(claimed_preview_runs) + len(claimed_provider_jobs)
+        ),
         dispatched_count=0,
         succeeded_count=succeeded_count,
         error_count=error_count,
@@ -122,6 +152,7 @@ def dispatch_claim_cycle(
     client: TenarieCoreClient | None = None,
     enqueue_job: Callable[[dict[str, str]], None] | None = None,
     enqueue_preview_run: Callable[[dict[str, str]], None] | None = None,
+    enqueue_provider_operation_job: Callable[[dict[str, str]], None] | None = None,
 ) -> WorkerCycleResult:
     """Claim eligible jobs and preview runs, then dispatch them to Celery."""
     runtime_client = client or build_tenarie_client(settings=settings)
@@ -135,7 +166,12 @@ def dispatch_claim_cycle(
         capability_keys=settings.capability_keys,
         max_runs=settings.max_jobs,
     )
-    if not claimed_jobs and not claimed_preview_runs:
+    claimed_provider_jobs = runtime_client.claim_provider_operation_jobs(
+        worker_id=settings.worker_id,
+        capability_keys=settings.capability_keys,
+        max_jobs=settings.max_jobs,
+    )
+    if not claimed_jobs and not claimed_preview_runs and not claimed_provider_jobs:
         return WorkerCycleResult(
             claimed_count=0,
             dispatched_count=0,
@@ -191,8 +227,33 @@ def dispatch_claim_cycle(
         else:
             dispatched_count += 1
 
+    provider_enqueue = (
+        enqueue_provider_operation_job or _enqueue_claimed_provider_operation_job
+    )
+    for provider_job in claimed_provider_jobs:
+        try:
+            provider_enqueue(provider_job.to_payload())
+        except Exception:
+            logger.exception(
+                "Failed to dispatch provider-operation job to Celery",
+                extra={"job_id": provider_job.job_id, "worker_id": settings.worker_id},
+            )
+            _submit_provider_operation_error(
+                client=runtime_client,
+                job_id=provider_job.job_id,
+                worker_id=settings.worker_id,
+                category="executor_dispatch_failed",
+                message="Failed to dispatch the provider-operation job.",
+                retryable=True,
+            )
+            error_count += 1
+        else:
+            dispatched_count += 1
+
     return WorkerCycleResult(
-        claimed_count=len(claimed_jobs) + len(claimed_preview_runs),
+        claimed_count=(
+            len(claimed_jobs) + len(claimed_preview_runs) + len(claimed_provider_jobs)
+        ),
         dispatched_count=dispatched_count,
         succeeded_count=0,
         error_count=error_count,
@@ -220,11 +281,22 @@ def process_claimed_job(
     source_payload = config_payload.get("source", {}) or {}
     source_summary = summarize_source_payload(source_payload)
     try:
-        execution_result = _execute_source_payload(
-            source_payload=source_payload,
-            settings=settings,
-            session=session,
-        )
+        with _periodic_heartbeat(
+            callback=lambda: client.send_heartbeat(
+                job_id=job.job_id,
+                worker_id=settings.worker_id,
+                message=settings.heartbeat_message,
+                metrics={},
+            ),
+            interval_seconds=settings.heartbeat_interval_seconds,
+            runtime_label="connector job",
+            runtime_id=job.job_id,
+        ):
+            execution_result = _execute_source_payload(
+                source_payload=source_payload,
+                settings=settings,
+                session=session,
+            )
     except WorkerExecutionError as exc:
         logger.warning(
             "Worker execution failed for connector job",
@@ -312,11 +384,22 @@ def process_claimed_preview_run(
     source_summary = summarize_source_payload(source_payload)
 
     try:
-        execution_result = _execute_source_payload(
-            source_payload=source_payload,
-            settings=settings,
-            session=session,
-        )
+        with _periodic_heartbeat(
+            callback=lambda: client.send_preview_heartbeat(
+                preview_run_id=preview_run.preview_run_id,
+                worker_id=settings.worker_id,
+                message=settings.heartbeat_message,
+                metrics={},
+            ),
+            interval_seconds=settings.heartbeat_interval_seconds,
+            runtime_label="workflow preview run",
+            runtime_id=preview_run.preview_run_id,
+        ):
+            execution_result = _execute_source_payload(
+                source_payload=source_payload,
+                settings=settings,
+                session=session,
+            )
     except WorkerExecutionError as exc:
         logger.warning(
             "Worker execution failed for workflow preview run",
@@ -382,6 +465,57 @@ def process_claimed_preview_run(
     return True
 
 
+def process_claimed_provider_operation_job(
+    *,
+    job: ClaimedProviderOperationJobSummary,
+    settings: WorkerRuntimeSettings,
+    client: TenarieCoreClient,
+) -> bool:
+    """Execute one short metadata-only phase of a durable provider operation."""
+    client.send_provider_operation_heartbeat(
+        job_id=job.job_id,
+        worker_id=settings.worker_id,
+        message=settings.heartbeat_message,
+        metrics={},
+    )
+    config_payload = client.fetch_provider_operation_job_config(
+        job_id=job.job_id,
+        worker_id=settings.worker_id,
+    )
+    try:
+        with _periodic_heartbeat(
+            callback=lambda: client.send_provider_operation_heartbeat(
+                job_id=job.job_id,
+                worker_id=settings.worker_id,
+                message=settings.heartbeat_message,
+                metrics={},
+            ),
+            interval_seconds=settings.heartbeat_interval_seconds,
+            runtime_label="provider operation",
+            runtime_id=job.job_id,
+        ):
+            output = execute_synthetic_provider_operation(config_payload)
+    except WorkerExecutionError as exc:
+        _submit_provider_operation_error(
+            client=client,
+            job_id=job.job_id,
+            worker_id=settings.worker_id,
+            category=exc.category,
+            message=exc.message,
+            retryable=exc.retryable,
+            details=exc.details,
+        )
+        return False
+
+    client.submit_provider_operation_result(
+        job_id=job.job_id,
+        worker_id=settings.worker_id,
+        status="succeeded",
+        output=output,
+    )
+    return True
+
+
 def claim_connector_jobs(
     *,
     settings: WorkerRuntimeSettings,
@@ -422,6 +556,61 @@ def build_tenarie_client(*, settings: WorkerRuntimeSettings) -> TenarieCoreClien
         connect_timeout_seconds=settings.connect_timeout_seconds,
         read_timeout_seconds=settings.read_timeout_seconds,
     )
+
+
+class _PeriodicHeartbeat:
+    """Renew one Core-side runtime lease while provider execution is active."""
+
+    def __init__(
+        self,
+        *,
+        callback: Callable[[], object],
+        interval_seconds: int,
+        runtime_label: str,
+        runtime_id: str,
+    ) -> None:
+        self.callback = callback
+        self.interval_seconds = max(1, int(interval_seconds))
+        self.runtime_label = runtime_label
+        self.runtime_id = runtime_id
+        self.stop_event = Event()
+        self.heartbeat_thread = Thread(
+            target=self._emit_until_stopped,
+            name=f"tenarie-heartbeat-{runtime_id}",
+            daemon=True,
+        )
+
+    def _emit_until_stopped(self) -> None:
+        """Emit best-effort renewals until provider execution finishes."""
+        while not self.stop_event.wait(self.interval_seconds):
+            try:
+                self.callback()
+            except Exception:
+                logger.warning(
+                    "Worker heartbeat renewal failed",
+                    extra={
+                        "runtime_label": self.runtime_label,
+                        "runtime_id": self.runtime_id,
+                    },
+                    exc_info=True,
+                )
+
+    def __enter__(self):
+        """Start periodic lease renewal."""
+        self.heartbeat_thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        """Stop lease renewal without changing provider exceptions."""
+        del exc_type, exc_value, traceback
+        self.stop_event.set()
+        self.heartbeat_thread.join(timeout=2)
+        return False
+
+
+def _periodic_heartbeat(**kwargs) -> _PeriodicHeartbeat:
+    """Build the heartbeat context used by job and preview execution."""
+    return _PeriodicHeartbeat(**kwargs)
 
 
 def _submit_execution_error(
@@ -474,6 +663,30 @@ def _submit_preview_execution_error(
     )
 
 
+def _submit_provider_operation_error(
+    *,
+    client: TenarieCoreClient,
+    job_id: str,
+    worker_id: str,
+    category: str,
+    message: str,
+    retryable: bool,
+    details: dict | None = None,
+) -> None:
+    """Submit one sanitized short-operation error back to Core."""
+    client.submit_provider_operation_result(
+        job_id=job_id,
+        worker_id=worker_id,
+        status="error",
+        error={
+            "category": str(category or "").strip(),
+            "message": str(message or "").strip(),
+            "retryable": bool(retryable),
+            "details": sanitize_error_details(details),
+        },
+    )
+
+
 def _enqueue_claimed_job(job_payload: dict[str, str]) -> None:
     """Enqueue one claimed connector job for executor-side processing."""
     from .tasks import execute_claimed_job_task
@@ -488,6 +701,13 @@ def _enqueue_claimed_preview_run(preview_run_payload: dict[str, str]) -> None:
     execute_claimed_preview_run_task.delay(preview_run_payload)
 
 
+def _enqueue_claimed_provider_operation_job(job_payload: dict[str, str]) -> None:
+    """Enqueue one short provider-operation job for executor processing."""
+    from .tasks import execute_claimed_provider_operation_job_task
+
+    execute_claimed_provider_operation_job_task.delay(job_payload)
+
+
 def _execute_source_payload(
     *,
     source_payload: dict,
@@ -498,29 +718,33 @@ def _execute_source_payload(
     capability_key = str(source_payload.get("capability_key") or "").strip()
     execution_plan = source_payload.get("execution_plan", {}) or {}
 
-    if isinstance(execution_plan, dict) and execution_plan:
-        return execute_custom_api_execution_plan(
-            source_payload,
-            connect_timeout_seconds=settings.connect_timeout_seconds,
-            read_timeout_seconds=settings.read_timeout_seconds,
-            session=session,
+    with custom_api_execution_budget(
+        max_requests=settings.execution_max_requests,
+        max_seconds=settings.execution_max_seconds,
+    ):
+        if isinstance(execution_plan, dict) and execution_plan:
+            return execute_custom_api_execution_plan(
+                source_payload,
+                connect_timeout_seconds=settings.connect_timeout_seconds,
+                read_timeout_seconds=settings.read_timeout_seconds,
+                session=session,
+            )
+        if capability_key == "custom_api:linear_steps":
+            return execute_custom_api_linear_steps(
+                source_payload,
+                connect_timeout_seconds=settings.connect_timeout_seconds,
+                read_timeout_seconds=settings.read_timeout_seconds,
+                session=session,
+            )
+        if capability_key == "custom_api:get_json":
+            return execute_custom_api_get(
+                source_payload,
+                connect_timeout_seconds=settings.connect_timeout_seconds,
+                read_timeout_seconds=settings.read_timeout_seconds,
+                session=session,
+            )
+        raise WorkerExecutionError(
+            category="unsupported_connector_action",
+            message="The worker runtime does not support this capability.",
+            retryable=False,
         )
-    if capability_key == "custom_api:linear_steps":
-        return execute_custom_api_linear_steps(
-            source_payload,
-            connect_timeout_seconds=settings.connect_timeout_seconds,
-            read_timeout_seconds=settings.read_timeout_seconds,
-            session=session,
-        )
-    if capability_key == "custom_api:get_json":
-        return execute_custom_api_get(
-            source_payload,
-            connect_timeout_seconds=settings.connect_timeout_seconds,
-            read_timeout_seconds=settings.read_timeout_seconds,
-            session=session,
-        )
-    raise WorkerExecutionError(
-        category="unsupported_connector_action",
-        message="The worker runtime does not support this capability.",
-        retryable=False,
-    )

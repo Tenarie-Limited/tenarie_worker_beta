@@ -139,3 +139,37 @@ class TenarieCoreClientTests(TestCase):
             preview_runs[0].preview_run_id,
             "preview-1",
         )
+
+    def test_claim_provider_operation_jobs_uses_expected_path(self):
+        session = _FakeSession(
+            {
+                "jobs": [
+                    {
+                        "job_id": "job-1",
+                        "provider_operation_id": "operation-1",
+                        "workflow_execution_id": "execution-1",
+                        "phase": "status",
+                        "sequence": 2,
+                        "capability_key": "synthetic_async:v1",
+                    }
+                ]
+            }
+        )
+        client = TenarieCoreClient(
+            base_url="https://tenant.example.com",
+            api_token="worker-token",
+            session=session,
+        )
+
+        jobs = client.claim_provider_operation_jobs(
+            worker_id="worker-1",
+            capability_keys=["synthetic_async:v1"],
+            max_jobs=5,
+        )
+
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].phase, "status")
+        self.assertEqual(
+            session.calls[0]["url"],
+            "https://tenant.example.com/api/v1/workflows/provider-operation-jobs/claim/",
+        )

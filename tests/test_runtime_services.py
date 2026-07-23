@@ -11,11 +11,13 @@ from runtime.services import (
     build_tenarie_client,
     dispatch_claim_cycle,
     process_claim_cycle,
+    process_claimed_provider_operation_job,
 )
 from runtime.tasks import execute_claimed_job_task, execute_claimed_preview_run_task
 from runtime.worker_settings import WorkerRuntimeSettings
 from tenarie_client.client import (
     ClaimedConnectorJobSummary,
+    ClaimedProviderOperationJobSummary,
     ClaimedWorkflowPreviewRunSummary,
 )
 
@@ -27,15 +29,21 @@ class _FakeClient:
         job_config=None,
         claimed_preview_runs=None,
         preview_run_config=None,
+        claimed_provider_jobs=None,
+        provider_job_config=None,
     ) -> None:
         self.claimed_jobs = claimed_jobs or []
         self.job_config = job_config or {}
         self.claimed_preview_runs = claimed_preview_runs or []
         self.preview_run_config = preview_run_config or {}
+        self.claimed_provider_jobs = claimed_provider_jobs or []
+        self.provider_job_config = provider_job_config or {}
         self.heartbeats = []
         self.results = []
         self.preview_heartbeats = []
         self.preview_results = []
+        self.provider_heartbeats = []
+        self.provider_results = []
 
     def claim_jobs(self, *, worker_id, capability_keys, max_jobs):
         self.claim_args = {
@@ -53,6 +61,16 @@ class _FakeClient:
         }
         return list(self.claimed_preview_runs)
 
+    def claim_provider_operation_jobs(
+        self, *, worker_id, capability_keys, max_jobs
+    ):
+        self.provider_claim_args = {
+            "worker_id": worker_id,
+            "capability_keys": capability_keys,
+            "max_jobs": max_jobs,
+        }
+        return list(self.claimed_provider_jobs)
+
     def fetch_job_config(self, *, job_id, worker_id):
         self.fetch_args = {"job_id": job_id, "worker_id": worker_id}
         return self.job_config
@@ -63,6 +81,10 @@ class _FakeClient:
             "worker_id": worker_id,
         }
         return self.preview_run_config
+
+    def fetch_provider_operation_job_config(self, *, job_id, worker_id):
+        self.provider_fetch_args = {"job_id": job_id, "worker_id": worker_id}
+        return self.provider_job_config
 
     def send_heartbeat(self, *, job_id, worker_id, message, metrics):
         self.heartbeats.append(
@@ -88,12 +110,29 @@ class _FakeClient:
         )
         return {}
 
+    def send_provider_operation_heartbeat(
+        self, *, job_id, worker_id, message, metrics
+    ):
+        self.provider_heartbeats.append(
+            {
+                "job_id": job_id,
+                "worker_id": worker_id,
+                "message": message,
+                "metrics": metrics,
+            }
+        )
+        return {}
+
     def submit_result(self, **kwargs):
         self.results.append(kwargs)
         return {}
 
     def submit_preview_result(self, **kwargs):
         self.preview_results.append(kwargs)
+        return {}
+
+    def submit_provider_operation_result(self, **kwargs):
+        self.provider_results.append(kwargs)
         return {}
 
 
@@ -167,6 +206,39 @@ class RuntimeServiceTests(TestCase):
             client.results[0]["error"]["category"],
             "unsupported_connector_action",
         )
+
+    def test_process_provider_operation_submits_metadata_only_result(self):
+        client = _FakeClient(
+            provider_job_config={
+                "provider_operation_id": "operation-1",
+                "phase": "submit",
+                "capability_key": "synthetic_async:v1",
+                "operation": {
+                    "provider_reference": "",
+                    "poll_attempt_count": 0,
+                    "config": {"processing_polls": 1},
+                },
+            }
+        )
+        job = ClaimedProviderOperationJobSummary(
+            job_id="job-1",
+            provider_operation_id="operation-1",
+            workflow_execution_id="execution-1",
+            phase="submit",
+            sequence=1,
+            capability_key="synthetic_async:v1",
+        )
+
+        succeeded = process_claimed_provider_operation_job(
+            job=job,
+            settings=self.settings,
+            client=client,
+        )
+
+        self.assertTrue(succeeded)
+        self.assertEqual(len(client.provider_heartbeats), 1)
+        self.assertEqual(client.provider_results[0]["status"], "succeeded")
+        self.assertNotIn("records", client.provider_results[0]["output"])
 
     @patch(
         "runtime.services.execute_custom_api_execution_plan",
@@ -669,6 +741,8 @@ class RuntimeServiceTests(TestCase):
         claimed_job = mock_process_claimed_job.call_args.kwargs["job"]
         self.assertEqual(claimed_job.job_id, "job-1")
         self.assertEqual(claimed_job.capability_key, "custom_api:get_json")
+        self.assertEqual(execute_claimed_job_task.soft_time_limit, 660)
+        self.assertEqual(execute_claimed_job_task.time_limit, 720)
 
     @patch("runtime.tasks.build_tenarie_client")
     @patch("runtime.tasks.process_claimed_preview_run", return_value=True)
