@@ -48,6 +48,11 @@ The current proven slice is intentionally narrow and security-focused:
   - outbound `https://` source calls only
   - worker callback to Tenarie over `https://` in normal operation
   - local worker-owned secret resolution through environment references
+  - bounded page, offset, cursor, and same-origin next-link pagination
+  - numeric cross-job continuation on the first GET step, including plans with
+    later bounded linear request steps
+  - per-record child pagination for at most 50 parent records, with explicit
+    parent-field projection and a 500-record combined step ceiling
 
 What this worker now does well:
 
@@ -217,8 +222,29 @@ The example stack runs the worker and Redis without Linux capabilities, with a
 read-only root filesystem, bounded temporary filesystems, process/CPU/memory
 ceilings, executor concurrency of two, and prefetch of one. The Python base and
 Redis references are pinned by immutable digest, and the local worker image
-uses an explicit beta tag. Production release automation must replace that
-local tag with the approved published worker-image digest.
+uses an explicit beta tag.
+
+Tenarie Limited does not currently publish this worker through a formal image
+repository. For a production source build:
+
+1. approve and record one clean Git commit
+2. build the worker from that exact commit
+3. record the resulting local image ID and the immutable Python and Redis
+   image digests
+4. deploy that recorded image without rebuilding it from another checkout
+
+The `tenarie-connector-worker:0.1.1-beta` tag is a convenient local label, not
+an immutable release identity. Do not approve or reproduce a production
+deployment from the tag alone, and do not build a production worker from a
+dirty working tree. If a formal image repository is introduced later, replace
+this source-build process with signed immutable image-digest publication and
+verification.
+
+Redis runs as the image's unprivileged `redis` account. Its container receives
+only `REDIS_PASSWORD`; connector credentials and other worker-only environment
+values are not passed into the broker container. The `redis-data` volume must
+remain writable by Redis UID/GID `999:1000` so RDB and AOF persistence can
+complete while the container keeps all Linux capabilities dropped.
 
 Every normal or preview source execution has two worker-wide limits in addition
 to the per-step limits in its Workflow: no more than 400 outbound provider
@@ -252,6 +278,36 @@ docker compose up -d redis worker-executor worker-poller
 docker compose ps
 docker compose logs -f redis worker-poller worker-executor
 ```
+
+### Repair a Redis volume created by an earlier stack
+
+Earlier versions of the bundled stack could start Redis as root while dropping
+all Linux capabilities. On an existing `redis-data` volume, this can leave RDB
+or AOF files owned by root and cause repeated errors such as:
+
+```text
+Failed opening the temp RDB file ... in server root dir /data: Permission denied
+```
+
+Preserve the broker data and repair its ownership once before starting the
+updated stack:
+
+```bash
+cd services/connector_worker
+docker compose stop worker-poller worker-executor redis
+docker compose run --rm --no-deps \
+  --user root \
+  --cap-add CHOWN \
+  --entrypoint chown \
+  redis -R 999:1000 /data
+docker compose up -d redis worker-executor worker-poller
+docker compose ps
+docker compose logs --tail=100 redis
+```
+
+The Redis service should become healthy without further background-save
+errors. Do not work around this condition by disabling persistence or
+`stop-writes-on-bgsave-error`; repair the volume ownership instead.
 
 When local Django runs on a tenant domain such as
 `http://your-tenant.tenarie.local:8000`, set

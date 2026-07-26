@@ -12,6 +12,7 @@ import requests
 from connectors.custom_api import (
     WorkerExecutionError,
     custom_api_execution_budget,
+    custom_api_request_headers,
     execute_custom_api_execution_plan,
     execute_custom_api_get,
     execute_custom_api_linear_steps,
@@ -721,7 +722,7 @@ def _execute_source_payload(
     with custom_api_execution_budget(
         max_requests=settings.execution_max_requests,
         max_seconds=settings.execution_max_seconds,
-    ):
+    ), custom_api_request_headers(source_payload.get("request_headers", {})):
         if isinstance(execution_plan, dict) and execution_plan:
             return execute_custom_api_execution_plan(
                 source_payload,

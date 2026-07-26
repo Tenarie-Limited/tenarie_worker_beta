@@ -22,9 +22,11 @@ from requests.adapters import HTTPAdapter
 
 from .constants import (
     MAX_CONTINUATION_PARTITIONS_PER_EXECUTION,
+    MAX_FIELD_ALLOWLIST_ENTRIES_PER_STEP,
     MAX_ITERATION_SOURCE_RECORDS_PER_STEP,
     MAX_OAUTH_TOKEN_RESPONSE_BYTES,
     MAX_OUTPUT_RECORDS_PER_STEP,
+    MAX_PRESERVED_PARENT_FIELDS_PER_STEP,
 )
 
 BLOCKED_HOSTNAMES = {
@@ -34,11 +36,31 @@ BLOCKED_HOSTNAMES = {
 }
 VARIABLE_TOKEN_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 ENVIRONMENT_REFERENCE_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{1,254}$")
+GITHUB_API_VERSION_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 GENERIC_API_EXECUTION_PLAN_CONTRACT_VERSION = "generic_api.v1"
+MAX_STATIC_REQUEST_HEADERS = 4
+MAX_STATIC_REQUEST_HEADER_VALUE_LENGTH = 255
+SUPPORTED_STATIC_REQUEST_HEADERS = {
+    "accept": "Accept",
+    "x-github-api-version": "X-GitHub-Api-Version",
+}
+SUPPORTED_ACCEPT_HEADER_VALUES = {
+    "application/json",
+    "application/vnd.api+json",
+    "application/vnd.github+json",
+}
+SUPPORTED_JSON_RESPONSE_MEDIA_TYPES = {
+    "application/json",
+    "application/vnd.api+json",
+}
 _MISSING = object()
 _ACTIVE_EXECUTION_BUDGET: ContextVar["_ExecutionBudget | None"] = ContextVar(
     "active_custom_api_execution_budget",
     default=None,
+)
+_ACTIVE_STATIC_REQUEST_HEADERS: ContextVar[dict[str, str]] = ContextVar(
+    "active_custom_api_static_request_headers",
+    default={},
 )
 
 
@@ -132,6 +154,17 @@ def custom_api_execution_budget(*, max_requests: int, max_seconds: int):
         _ACTIVE_EXECUTION_BUDGET.reset(token)
 
 
+@contextmanager
+def custom_api_request_headers(headers: object):
+    """Apply one validated static-header set to provider requests."""
+    normalized_headers = _normalize_static_request_headers(headers)
+    token = _ACTIVE_STATIC_REQUEST_HEADERS.set(normalized_headers)
+    try:
+        yield
+    finally:
+        _ACTIVE_STATIC_REQUEST_HEADERS.reset(token)
+
+
 @dataclass(frozen=True)
 class _ResolvedDestination:
     """Validated host identity and one pinned public connection address."""
@@ -200,6 +233,18 @@ def _raise_step_record_limit_exceeded(*, details: dict[str, Any]) -> None:
     )
 
 
+def _extend_bounded_step_records(
+    *,
+    combined_records: list[dict[str, Any]],
+    new_records: list[dict[str, Any]],
+    details: dict[str, Any],
+) -> None:
+    """Append normalized records without exceeding the per-step output ceiling."""
+    if len(combined_records) + len(new_records) > MAX_OUTPUT_RECORDS_PER_STEP:
+        _raise_step_record_limit_exceeded(details=details)
+    combined_records.extend(new_records)
+
+
 def execute_custom_api_execution_plan(
     source_payload: dict[str, Any],
     *,
@@ -208,6 +253,29 @@ def execute_custom_api_execution_plan(
     session: requests.Session | None = None,
 ) -> CustomApiExecutionResult:
     """Execute one versioned custom-API source plan."""
+    execution_plan = source_payload.get("execution_plan", {}) or {}
+    request_headers = (
+        execution_plan.get("request_headers", {})
+        if isinstance(execution_plan, dict)
+        else {}
+    )
+    with custom_api_request_headers(request_headers):
+        return _execute_custom_api_execution_plan(
+            source_payload,
+            connect_timeout_seconds=connect_timeout_seconds,
+            read_timeout_seconds=read_timeout_seconds,
+            session=session,
+        )
+
+
+def _execute_custom_api_execution_plan(
+    source_payload: dict[str, Any],
+    *,
+    connect_timeout_seconds: int,
+    read_timeout_seconds: int,
+    session: requests.Session | None = None,
+) -> CustomApiExecutionResult:
+    """Execute one validated versioned custom-API source plan."""
     execution_plan = source_payload.get("execution_plan", {}) or {}
     if not isinstance(execution_plan, dict):
         raise WorkerExecutionError(
@@ -540,10 +608,18 @@ def _execute_iterated_custom_api_request(
             retryable=False,
             details={"mode": iteration_mode},
         )
-    if pagination:
+    if (
+        pagination
+        and isinstance(pagination, dict)
+        and isinstance(pagination.get("continuation"), dict)
+        and pagination.get("continuation")
+    ):
         raise WorkerExecutionError(
             category="invalid_request_configuration",
-            message="Worker per-record iteration cannot be combined with pagination.",
+            message=(
+                "Worker per-record pagination cannot be combined with "
+                "cross-job continuation."
+            ),
             retryable=False,
         )
     if checkpointing:
@@ -572,9 +648,25 @@ def _execute_iterated_custom_api_request(
                 "max_records": MAX_ITERATION_SOURCE_RECORDS_PER_STEP,
             },
         )
+    preserved_parent_fields = iteration.get("preserved_parent_fields", []) or []
+    if not isinstance(preserved_parent_fields, list):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker iteration preserved parent fields must be a JSON array.",
+            retryable=False,
+        )
+    if len(preserved_parent_fields) > MAX_PRESERVED_PARENT_FIELDS_PER_STEP:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker iteration preserved parent fields exceeded the configured cap.",
+            retryable=False,
+            details={"max_fields": MAX_PRESERVED_PARENT_FIELDS_PER_STEP},
+        )
 
     combined_records: list[dict[str, Any]] = []
     request_hashes: list[str] = []
+    pagination_stop_reasons: list[str] = []
+    pagination_pages_fetched = 0
     last_http_status = 200
     request_count = 0
 
@@ -608,7 +700,7 @@ def _execute_iterated_custom_api_request(
             body_json=rendered_body_json,
             auth_payload=auth_payload,
             max_response_bytes=max_response_bytes,
-            pagination={},
+            pagination=pagination,
             checkpointing={},
             response_handling=response_handling,
             normalization=normalization,
@@ -616,19 +708,75 @@ def _execute_iterated_custom_api_request(
             timeout_seconds=timeout_seconds,
             session=session,
         )
-        request_count += 1
+        request_pagination = request_result.summary.get("pagination", {}) or {}
+        if isinstance(request_pagination, dict) and request_pagination:
+            pages_fetched = int(request_pagination.get("pages_fetched") or 0)
+            pagination_pages_fetched += pages_fetched
+            request_count += pages_fetched
+            stopped_reason = str(
+                request_pagination.get("stopped_reason") or "unknown"
+            ).strip()
+            if stopped_reason and stopped_reason not in pagination_stop_reasons:
+                pagination_stop_reasons.append(stopped_reason[:100])
+        else:
+            request_count += 1
         last_http_status = int(request_result.summary.get("http_status", 200) or 200)
         request_hashes.append(request_result.response_hash)
-        if len(combined_records) + len(request_result.records) > MAX_OUTPUT_RECORDS_PER_STEP:
-            _raise_step_record_limit_exceeded(
-                details={
-                    "step_key": step_key,
-                    "stage": "iteration_aggregate",
-                    "records_source": records_source,
-                    "requests_executed": request_count,
-                }
-            )
-        combined_records.extend(request_result.records)
+        parent_context = _build_parent_context(
+            parent_record=record,
+            preserved_parent_fields=preserved_parent_fields,
+        )
+        iterated_output_records = []
+        for request_record in request_result.records:
+            output_record = dict(request_record)
+            if parent_context:
+                if "parent_context" in output_record:
+                    raise WorkerExecutionError(
+                        category="invalid_response_shape",
+                        message=(
+                            "Iterated response records may not already define "
+                            "parent_context."
+                        ),
+                        retryable=False,
+                    )
+                output_record["parent_context"] = deepcopy(parent_context)
+            iterated_output_records.append(output_record)
+        _extend_bounded_step_records(
+            combined_records=combined_records,
+            new_records=iterated_output_records,
+            details={
+                "step_key": step_key,
+                "stage": "iteration_aggregate",
+                "records_source": records_source,
+                "requests_executed": request_count,
+            },
+        )
+
+    pagination_summary: dict[str, Any] = {}
+    if pagination:
+        complete_reasons = {
+            "empty_page",
+            "short_page",
+            "missing_cursor",
+            "missing_next_link",
+        }
+        incomplete_reasons = [
+            reason
+            for reason in pagination_stop_reasons
+            if reason not in complete_reasons
+        ]
+        if incomplete_reasons:
+            aggregate_stop_reason = incomplete_reasons[0]
+        elif pagination_stop_reasons:
+            aggregate_stop_reason = "iterated_pages_complete"
+        else:
+            aggregate_stop_reason = "iterated_source_empty"
+        pagination_summary = {
+            "mode": str(pagination.get("mode") or "").strip(),
+            "pages_fetched": pagination_pages_fetched,
+            "stopped_reason": aggregate_stop_reason,
+            "per_record_stop_reasons": pagination_stop_reasons,
+        }
 
     return _ConnectorStepExecutionResult(
         records=combined_records,
@@ -642,7 +790,9 @@ def _execute_iterated_custom_api_request(
                 "requests_executed": request_count,
                 "max_records": MAX_ITERATION_SOURCE_RECORDS_PER_STEP,
                 "max_output_records": MAX_OUTPUT_RECORDS_PER_STEP,
+                "preserved_parent_fields_count": len(preserved_parent_fields),
             },
+            **({"pagination": pagination_summary} if pagination_summary else {}),
         },
         response_hash=_combine_response_hashes(request_hashes),
     )
@@ -773,6 +923,16 @@ def _execute_custom_api_request(
             session=session,
         )
     if pagination_mode == "offset_limit":
+        omit_initial_offset = normalized_pagination.get("omit_initial_offset")
+        if omit_initial_offset is not None and not isinstance(
+            omit_initial_offset,
+            bool,
+        ):
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker omit_initial_offset pagination setting must be boolean.",
+                retryable=False,
+            )
         try:
             start_offset = int(normalized_pagination.get("start_offset") or 0)
             page_size = int(normalized_pagination.get("page_size") or 100)
@@ -798,6 +958,7 @@ def _execute_custom_api_request(
             offset_param=str(normalized_pagination.get("offset_param") or "").strip(),
             limit_param=str(normalized_pagination.get("limit_param") or "").strip(),
             start_offset=start_offset,
+            omit_initial_offset=omit_initial_offset is True,
             page_size=page_size,
             max_pages=max_pages,
             continuation=continuation,
@@ -1000,6 +1161,10 @@ def _perform_json_request_to_url(
         timeout_seconds=timeout_seconds,
         session=session,
     )
+    headers = {
+        **headers,
+        **_ACTIVE_STATIC_REQUEST_HEADERS.get(),
+    }
     headers["Host"] = _destination_host_header(destination)
     effective_connect_timeout = _clamp_execution_timeout(connect_timeout_seconds)
     effective_read_timeout = _clamp_execution_timeout(timeout_seconds)
@@ -1042,7 +1207,7 @@ def _perform_json_request_to_url(
                 )
 
             content_type = str(response.headers.get("Content-Type") or "").lower()
-            if "application/json" not in content_type:
+            if not _is_supported_json_response_content_type(content_type):
                 raise WorkerExecutionError(
                     category="invalid_response_content_type",
                     message="Remote API response must be JSON.",
@@ -1113,6 +1278,7 @@ def _execute_page_number_paginated_request(
 
     combined_records: list[dict[str, Any]] = []
     page_hashes: list[str] = []
+    seen_nonempty_page_hashes: set[str] = set()
     pages_fetched = 0
     last_http_status = 200
     stopped_reason = "max_pages_reached"
@@ -1151,10 +1317,28 @@ def _execute_page_number_paginated_request(
         pages_fetched += 1
         last_http_status = int(page_result.summary.get("http_status", 200) or 200)
         page_hashes.append(page_result.response_hash)
-        combined_records.extend(page_result.records)
         if not page_result.records:
             stopped_reason = "empty_page"
             break
+        if page_result.response_hash in seen_nonempty_page_hashes:
+            raise WorkerExecutionError(
+                category="invalid_response_shape",
+                message=(
+                    "Remote API repeated page content during page-number "
+                    "pagination."
+                ),
+                retryable=False,
+            )
+        seen_nonempty_page_hashes.add(page_result.response_hash)
+        _extend_bounded_step_records(
+            combined_records=combined_records,
+            new_records=page_result.records,
+            details={
+                "step_key": step_key,
+                "stage": "page_number_pagination",
+                "pages_fetched": pages_fetched,
+            },
+        )
 
     return _ConnectorStepExecutionResult(
         records=combined_records,
@@ -1203,6 +1387,7 @@ def _execute_offset_limit_paginated_request(
     offset_param: str,
     limit_param: str,
     start_offset: int,
+    omit_initial_offset: bool,
     page_size: int,
     max_pages: int,
     continuation: dict[str, Any],
@@ -1245,9 +1430,10 @@ def _execute_offset_limit_paginated_request(
         current_offset = start_offset + (page_offset * page_size)
         page_query_params = {
             **normalized_query_params,
-            offset_param: current_offset,
             limit_param: page_size,
         }
+        if not (omit_initial_offset and current_offset == 0):
+            page_query_params[offset_param] = current_offset
         page_result = _execute_single_custom_api_request(
             method=method,
             step_key=step_key,
@@ -1272,7 +1458,15 @@ def _execute_offset_limit_paginated_request(
         pages_fetched += 1
         last_http_status = int(page_result.summary.get("http_status", 200) or 200)
         page_hashes.append(page_result.response_hash)
-        combined_records.extend(page_result.records)
+        _extend_bounded_step_records(
+            combined_records=combined_records,
+            new_records=page_result.records,
+            details={
+                "step_key": step_key,
+                "stage": "offset_limit_pagination",
+                "pages_fetched": pages_fetched,
+            },
+        )
         if page_record_count == 0:
             stopped_reason = "empty_page"
             break
@@ -1417,7 +1611,15 @@ def _execute_cursor_token_paginated_request(
         pages_fetched += 1
         last_http_status = page_json_result.status_code
         page_hashes.append(page_json_result.response_hash)
-        combined_records.extend(page_records)
+        _extend_bounded_step_records(
+            combined_records=combined_records,
+            new_records=page_records,
+            details={
+                "step_key": step_key,
+                "stage": "cursor_token_pagination",
+                "pages_fetched": pages_fetched,
+            },
+        )
         if not page_records:
             stopped_reason = "empty_page"
             break
@@ -1552,7 +1754,15 @@ def _execute_next_link_paginated_request(
         pages_fetched += 1
         last_http_status = page_json_result.status_code
         page_hashes.append(page_json_result.response_hash)
-        combined_records.extend(page_records)
+        _extend_bounded_step_records(
+            combined_records=combined_records,
+            new_records=page_records,
+            details={
+                "step_key": step_key,
+                "stage": "next_link_pagination",
+                "pages_fetched": pages_fetched,
+            },
+        )
         if not page_records:
             stopped_reason = "empty_page"
             break
@@ -1944,6 +2154,63 @@ def _normalize_request_path(path: Any) -> str:
             retryable=False,
         )
     return normalized_path
+
+
+def _normalize_static_request_headers(value: object) -> dict[str, str]:
+    """Return the bounded non-secret provider headers accepted by the worker."""
+    if value in (None, ""):
+        return {}
+    if not isinstance(value, dict) or len(value) > MAX_STATIC_REQUEST_HEADERS:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker provider request headers are invalid.",
+            retryable=False,
+        )
+
+    normalized_headers: dict[str, str] = {}
+    for raw_name, raw_value in value.items():
+        normalized_name = str(raw_name or "").strip().lower()
+        canonical_name = SUPPORTED_STATIC_REQUEST_HEADERS.get(normalized_name)
+        if (
+            canonical_name is None
+            or canonical_name in normalized_headers
+            or not isinstance(raw_value, str)
+        ):
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker provider request headers are invalid.",
+                retryable=False,
+            )
+
+        normalized_value = raw_value.strip()
+        if (
+            not normalized_value
+            or len(normalized_value) > MAX_STATIC_REQUEST_HEADER_VALUE_LENGTH
+            or "\r" in normalized_value
+            or "\n" in normalized_value
+            or (
+                canonical_name == "Accept"
+                and normalized_value not in SUPPORTED_ACCEPT_HEADER_VALUES
+            )
+            or (
+                canonical_name == "X-GitHub-Api-Version"
+                and not GITHUB_API_VERSION_PATTERN.fullmatch(normalized_value)
+            )
+        ):
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker provider request headers are invalid.",
+                retryable=False,
+            )
+        normalized_headers[canonical_name] = normalized_value
+
+    return normalized_headers
+
+
+def _is_supported_json_response_content_type(value: object) -> bool:
+    """Return whether one response uses an explicitly supported JSON media type."""
+    media_type = str(value or "").split(";", 1)[0].strip().lower()
+    return media_type in SUPPORTED_JSON_RESPONSE_MEDIA_TYPES
 
 
 def _render_template_value(value: Any, *, context: dict[str, Any]) -> Any:
@@ -2442,7 +2709,7 @@ def _normalize_records(
 
     records_path = str(normalized_response_handling.get("records_path") or "").strip()
     extracted_payload = payload
-    if records_path:
+    if records_path and records_path != "$":
         extracted_payload = _resolve_payload_reference(payload=payload, reference=records_path)
         if extracted_payload is _MISSING:
             raise WorkerExecutionError(
@@ -2628,8 +2895,39 @@ def _apply_normalization(
             details={"mode": normalization_mode},
         )
 
+    field_allowlist = normalized_config.get("field_allowlist", []) or []
     field_coercions = normalized_config.get("field_coercions", []) or []
     field_mappings = normalized_config.get("field_mappings", []) or []
+    if not isinstance(field_allowlist, list):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization field allowlist must be a JSON array.",
+            retryable=False,
+        )
+    if len(field_allowlist) > MAX_FIELD_ALLOWLIST_ENTRIES_PER_STEP:
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization field allowlist exceeds the approved entry limit.",
+            retryable=False,
+        )
+    normalized_allowlist = []
+    for field_name in field_allowlist:
+        normalized_field_name = (
+            field_name.strip() if isinstance(field_name, str) else ""
+        )
+        if not normalized_field_name:
+            raise WorkerExecutionError(
+                category="invalid_request_configuration",
+                message="Worker normalization field allowlist entries must be non-empty strings.",
+                retryable=False,
+            )
+        normalized_allowlist.append(normalized_field_name)
+    if len(set(normalized_allowlist)) != len(normalized_allowlist):
+        raise WorkerExecutionError(
+            category="invalid_request_configuration",
+            message="Worker normalization field allowlist entries must be unique.",
+            retryable=False,
+        )
     if not isinstance(field_mappings, list):
         raise WorkerExecutionError(
             category="invalid_request_configuration",
@@ -2642,7 +2940,7 @@ def _apply_normalization(
             message="Worker normalization field coercions must be a JSON array.",
             retryable=False,
         )
-    if not field_mappings and not field_coercions:
+    if not field_mappings and not field_coercions and not normalized_allowlist:
         return records, {"normalization_mode": normalization_mode}
 
     normalized_records = [dict(record) for record in records]
@@ -2733,8 +3031,20 @@ def _apply_normalization(
             ):
                 applied_count += 1
 
+    if normalized_allowlist:
+        normalized_records = [
+            {
+                field_name: record[field_name]
+                for field_name in normalized_allowlist
+                if field_name in record
+            }
+            for record in normalized_records
+        ]
+
     return normalized_records, {
         "normalization_mode": normalization_mode,
+        "field_allowlist_count": len(normalized_allowlist),
+        "field_projection_applied": bool(normalized_allowlist),
         "field_mappings_count": len(field_mappings),
         "field_mappings_applied": field_mapping_applied_count,
         "field_coercions_count": len(field_coercions),

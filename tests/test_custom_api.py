@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import socket
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -207,6 +208,256 @@ class CustomApiExecutionTests(TestCase):
         self.assertEqual(result.records[0]["title"], "First")
         self.assertEqual(session.last_kwargs["method"], "GET")
         self.assertEqual(session.last_kwargs["url"], "https://api.example.com/findings")
+
+    @patch.dict(os.environ, {"GITHUB_API_TOKEN": "github-token"}, clear=False)
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execution_plan_sends_bounded_static_provider_headers(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _FakeSession(
+            _FakeResponse(
+                json_payload=[],
+                content=b"[]",
+            )
+        )
+
+        execute_custom_api_execution_plan(
+            {
+                "base_url": "https://api.github.com",
+                "auth": {
+                    "strategy": "static_bearer",
+                    "secret_backend": "environment",
+                    "secret_bindings": {"token": "GITHUB_API_TOKEN"},
+                    "public_config": {},
+                },
+                "execution_plan": {
+                    "contract_version": "generic_api.v1",
+                    "execution_mode": "single_request",
+                    "request_headers": {
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2026-03-10",
+                    },
+                    "steps": [
+                        {
+                            "step_key": "get_1",
+                            "step_type": "connector_get",
+                            "request": {"path": "/user/repos", "query_params": {}},
+                            "limits": {
+                                "timeout_seconds": 30,
+                                "max_response_bytes": 4096,
+                            },
+                            "output_alias": "get_1",
+                        }
+                    ],
+                    "final_output_alias": "get_1",
+                    "normalization": {"mode": "records_contract_v1"},
+                },
+            },
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            session=session,
+        )
+
+        self.assertEqual(
+            session.last_kwargs["headers"]["Accept"],
+            "application/vnd.github+json",
+        )
+        self.assertEqual(
+            session.last_kwargs["headers"]["X-GitHub-Api-Version"],
+            "2026-03-10",
+        )
+        self.assertEqual(
+            session.last_kwargs["headers"]["Authorization"],
+            "Bearer github-token",
+        )
+
+    @patch.dict(
+        os.environ,
+        {"SNYK_API_TOKEN": "token snyk-test-token"},
+        clear=False,
+    )
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execution_plan_supports_snyk_json_api_media_type(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _FakeSession(
+            _FakeResponse(
+                headers={"Content-Type": "application/vnd.api+json; charset=utf-8"},
+                json_payload={"data": []},
+                content=b'{"data":[]}',
+            )
+        )
+
+        result = execute_custom_api_execution_plan(
+            {
+                "base_url": "https://api.snyk.io/rest",
+                "auth": {
+                    "strategy": "static_header",
+                    "secret_backend": "environment",
+                    "secret_bindings": {"secret": "SNYK_API_TOKEN"},
+                    "public_config": {"header_name": "Authorization"},
+                },
+                "execution_plan": {
+                    "contract_version": "generic_api.v1",
+                    "execution_mode": "single_request",
+                    "request_headers": {
+                        "Accept": "application/vnd.api+json",
+                    },
+                    "steps": [
+                        {
+                            "step_key": "get_1",
+                            "step_type": "connector_get",
+                            "request": {
+                                "path": "/orgs/example/projects",
+                                "query_params": {"version": "2024-10-15"},
+                            },
+                            "limits": {
+                                "timeout_seconds": 30,
+                                "max_response_bytes": 4096,
+                            },
+                            "response_handling": {"records_path": "data"},
+                            "output_alias": "get_1",
+                        }
+                    ],
+                    "final_output_alias": "get_1",
+                    "normalization": {"mode": "records_contract_v1"},
+                },
+            },
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            session=session,
+        )
+
+        self.assertEqual(result.records, [])
+        self.assertEqual(
+            session.last_kwargs["headers"]["Accept"],
+            "application/vnd.api+json",
+        )
+        self.assertEqual(
+            session.last_kwargs["headers"]["Authorization"],
+            "token snyk-test-token",
+        )
+
+    @patch.dict(
+        os.environ,
+        {"SENTINELONE_API_TOKEN": "ApiToken sentinel-one-test-token"},
+        clear=False,
+    )
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execution_plan_supports_sentinel_one_api_token_header(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _FakeSession(
+            _FakeResponse(
+                json_payload={
+                    "pagination": {"nextCursor": None, "totalItems": 1},
+                    "errors": [],
+                    "data": [],
+                },
+                content=(
+                    b'{"pagination":{"nextCursor":null,"totalItems":1},'
+                    b'"errors":[],"data":[]}'
+                ),
+            )
+        )
+
+        result = execute_custom_api_execution_plan(
+            {
+                "base_url": "https://example.sentinelone.net",
+                "auth": {
+                    "strategy": "static_header",
+                    "secret_backend": "environment",
+                    "secret_bindings": {
+                        "secret": "SENTINELONE_API_TOKEN"
+                    },
+                    "public_config": {"header_name": "Authorization"},
+                },
+                "execution_plan": {
+                    "contract_version": "generic_api.v1",
+                    "execution_mode": "single_request",
+                    "request_headers": {"Accept": "application/json"},
+                    "steps": [
+                        {
+                            "step_key": "get_1",
+                            "step_type": "connector_get",
+                            "request": {
+                                "path": "/web/api/v2.1/agents",
+                                "query_params": {"countOnly": True},
+                            },
+                            "limits": {
+                                "timeout_seconds": 30,
+                                "max_response_bytes": 4096,
+                            },
+                            "response_handling": {"records_path": "$"},
+                            "output_alias": "get_1",
+                        }
+                    ],
+                    "final_output_alias": "get_1",
+                    "normalization": {"mode": "records_contract_v1"},
+                },
+            },
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            session=session,
+        )
+
+        self.assertEqual(result.records[0]["pagination"]["totalItems"], 1)
+        self.assertEqual(
+            session.last_kwargs["headers"]["Authorization"],
+            "ApiToken sentinel-one-test-token",
+        )
+
+    def test_execution_plan_rejects_unapproved_static_provider_header(self):
+        with self.assertRaises(WorkerExecutionError) as exc:
+            execute_custom_api_execution_plan(
+                {
+                    "base_url": "https://api.example.com",
+                    "auth": {"mode": "none"},
+                    "execution_plan": {
+                        "contract_version": "generic_api.v1",
+                        "execution_mode": "single_request",
+                        "request_headers": {
+                            "Authorization": "Bearer committed-token"
+                        },
+                        "steps": [
+                            {
+                                "step_key": "get_1",
+                                "step_type": "connector_get",
+                                "request": {
+                                    "path": "/findings",
+                                    "query_params": {},
+                                },
+                                "limits": {
+                                    "timeout_seconds": 30,
+                                    "max_response_bytes": 4096,
+                                },
+                                "output_alias": "get_1",
+                            }
+                        ],
+                        "final_output_alias": "get_1",
+                        "normalization": {"mode": "records_contract_v1"},
+                    },
+                },
+                connect_timeout_seconds=5,
+                read_timeout_seconds=30,
+                session=_FakeSession(
+                    _FakeResponse(json_payload=[], content=b"[]")
+                ),
+            )
+
+        self.assertEqual(exc.exception.category, "invalid_request_configuration")
 
     @patch(
         "connectors.custom_api.socket.getaddrinfo",
@@ -440,6 +691,142 @@ class CustomApiExecutionTests(TestCase):
         "connectors.custom_api.socket.getaddrinfo",
         return_value=[(None, None, None, None, ("8.8.8.8", 443))],
     )
+    def test_page_number_pagination_supports_explicit_response_root(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _SequenceSession(
+            [
+                _FakeResponse(
+                    json_payload=[{"id": 1, "visibility": "private"}],
+                    content=b'[{"id":1,"visibility":"private"}]',
+                ),
+                _FakeResponse(
+                    json_payload=[],
+                    content=b"[]",
+                ),
+            ]
+        )
+
+        result = execute_custom_api_execution_plan(
+            {
+                "base_url": "https://api.example.com",
+                "auth": {"mode": "none"},
+                "execution_plan": {
+                    "contract_version": "generic_api.v1",
+                    "execution_mode": "single_request",
+                    "steps": [
+                        {
+                            "step_key": "get_1",
+                            "step_type": "connector_get",
+                            "request": {
+                                "path": "/repositories",
+                                "query_params": {"per_page": 50},
+                            },
+                            "limits": {
+                                "timeout_seconds": 30,
+                                "max_response_bytes": 4096,
+                            },
+                            "pagination": {
+                                "mode": "page_number",
+                                "page_param": "page",
+                                "start_page": 1,
+                                "max_pages": 5,
+                            },
+                            "response_handling": {"records_path": "$"},
+                            "output_alias": "get_1",
+                        }
+                    ],
+                    "final_output_alias": "get_1",
+                    "normalization": {"mode": "records_contract_v1"},
+                },
+            },
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            session=session,
+        )
+
+        self.assertEqual(
+            result.records,
+            [{"id": 1, "visibility": "private"}],
+        )
+        self.assertEqual(result.summary["pagination"]["pages_fetched"], 2)
+        self.assertEqual(result.summary["pagination"]["stopped_reason"], "empty_page")
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_page_number_pagination_rejects_repeated_nonempty_page_content(
+        self,
+        _mock_getaddrinfo,
+    ):
+        repeated_content = b'{"data":{"items":[{"title":"Repeated"}]}}'
+        session = _SequenceSession(
+            [
+                _FakeResponse(
+                    json_payload={"data": {"items": [{"title": "Repeated"}]}},
+                    content=repeated_content,
+                ),
+                _FakeResponse(
+                    json_payload={"data": {"items": [{"title": "Repeated"}]}},
+                    content=repeated_content,
+                ),
+            ]
+        )
+
+        with self.assertRaises(WorkerExecutionError) as exc:
+            execute_custom_api_execution_plan(
+                {
+                    "base_url": "https://api.example.com",
+                    "auth": {"mode": "none"},
+                    "execution_plan": {
+                        "contract_version": "generic_api.v1",
+                        "execution_mode": "single_request",
+                        "steps": [
+                            {
+                                "step_key": "get_1",
+                                "step_type": "connector_get",
+                                "request": {
+                                    "path": "/findings",
+                                    "query_params": {},
+                                },
+                                "limits": {
+                                    "timeout_seconds": 30,
+                                    "max_response_bytes": 4096,
+                                },
+                                "pagination": {
+                                    "mode": "page_number",
+                                    "page_param": "page",
+                                    "start_page": 1,
+                                    "max_pages": 5,
+                                },
+                                "response_handling": {
+                                    "records_path": "data.items"
+                                },
+                                "output_alias": "get_1",
+                            }
+                        ],
+                        "final_output_alias": "get_1",
+                        "normalization": {"mode": "records_contract_v1"},
+                    },
+                },
+                connect_timeout_seconds=5,
+                read_timeout_seconds=30,
+                session=session,
+            )
+
+        self.assertEqual(exc.exception.category, "invalid_response_shape")
+        self.assertFalse(exc.exception.retryable)
+        self.assertEqual(
+            [call["params"]["page"] for call in session.calls],
+            [1, 2],
+        )
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
     def test_execute_custom_api_execution_plan_supports_offset_limit_pagination(
         self,
         _mock_getaddrinfo,
@@ -569,6 +956,88 @@ class CustomApiExecutionTests(TestCase):
             },
         )
         self.assertEqual([call["params"]["page"] for call in session.calls], [4, 5])
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_page_number_pagination_rejects_combined_record_overflow(
+        self,
+        _mock_getaddrinfo,
+    ):
+        first_page = {
+            "data": {
+                "items": [{"id": f"first-{index}"} for index in range(300)]
+            }
+        }
+        second_page = {
+            "data": {
+                "items": [{"id": f"second-{index}"} for index in range(300)]
+            }
+        }
+        session = _SequenceSession(
+            [
+                _FakeResponse(
+                    json_payload=first_page,
+                    content=json.dumps(first_page).encode("utf-8"),
+                ),
+                _FakeResponse(
+                    json_payload=second_page,
+                    content=json.dumps(second_page).encode("utf-8"),
+                ),
+            ]
+        )
+
+        with self.assertRaises(WorkerExecutionError) as exc:
+            execute_custom_api_execution_plan(
+                {
+                    "base_url": "https://api.example.com",
+                    "auth": {"mode": "none"},
+                    "execution_plan": {
+                        "contract_version": "generic_api.v1",
+                        "execution_mode": "single_request",
+                        "steps": [
+                            {
+                                "step_key": "get_1",
+                                "step_type": "connector_get",
+                                "request": {
+                                    "path": "/findings",
+                                    "query_params": {},
+                                },
+                                "limits": {
+                                    "timeout_seconds": 30,
+                                    "max_response_bytes": 200000,
+                                },
+                                "pagination": {
+                                    "mode": "page_number",
+                                    "page_param": "page",
+                                    "start_page": 1,
+                                    "max_pages": 2,
+                                },
+                                "response_handling": {
+                                    "records_path": "data.items"
+                                },
+                                "output_alias": "get_1",
+                            }
+                        ],
+                        "final_output_alias": "get_1",
+                        "normalization": {"mode": "records_contract_v1"},
+                    },
+                },
+                connect_timeout_seconds=5,
+                read_timeout_seconds=30,
+                session=session,
+            )
+
+        self.assertEqual(exc.exception.category, "response_limit_exceeded")
+        self.assertEqual(
+            exc.exception.details["stage"],
+            "page_number_pagination",
+        )
+        self.assertEqual(
+            exc.exception.details["max_records"],
+            MAX_OUTPUT_RECORDS_PER_STEP,
+        )
 
     @patch(
         "connectors.custom_api.socket.getaddrinfo",
@@ -1153,6 +1622,11 @@ class CustomApiExecutionTests(TestCase):
                             "response_handling": {"records_path": "data.items"},
                             "normalization": {
                                 "mode": "records_contract_v1",
+                                "field_allowlist": [
+                                    "asset_id",
+                                    "metadata",
+                                    "score",
+                                ],
                                 "field_mappings": [
                                     {"output_field": "asset_id", "source_path": "id"},
                                     {
@@ -1183,9 +1657,69 @@ class CustomApiExecutionTests(TestCase):
         self.assertEqual(result.records[0]["asset_id"], "asset-1")
         self.assertEqual(result.records[0]["metadata"]["source"], "digitalocean")
         self.assertEqual(result.records[0]["score"], 7)
+        self.assertNotIn("id", result.records[0])
+        self.assertNotIn("attributes", result.records[0])
+        self.assertEqual(result.summary["field_allowlist_count"], 3)
+        self.assertTrue(result.summary["field_projection_applied"])
         self.assertEqual(result.summary["field_mappings_count"], 3)
         self.assertEqual(result.summary["field_mappings_applied"], 3)
         self.assertEqual(result.summary["field_coercions_applied"], 1)
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_execute_custom_api_execution_plan_rejects_invalid_field_allowlist(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _FakeSession(
+            _FakeResponse(
+                json_payload={"data": {"items": [{"id": "asset-1"}]}},
+                content=b'{"data":{"items":[{"id":"asset-1"}]}}',
+            )
+        )
+
+        with self.assertRaises(WorkerExecutionError) as exc:
+            execute_custom_api_execution_plan(
+                {
+                    "base_url": "https://api.example.com",
+                    "auth": {"mode": "none"},
+                    "execution_plan": {
+                        "contract_version": "generic_api.v1",
+                        "execution_mode": "single_request",
+                        "steps": [
+                            {
+                                "step_key": "get_1",
+                                "step_type": "connector_get",
+                                "request": {
+                                    "path": "/findings",
+                                    "query_params": {},
+                                },
+                                "limits": {
+                                    "timeout_seconds": 30,
+                                    "max_response_bytes": 4096,
+                                },
+                                "response_handling": {
+                                    "records_path": "data.items"
+                                },
+                                "normalization": {
+                                    "mode": "records_contract_v1",
+                                    "field_allowlist": "id",
+                                },
+                                "output_alias": "get_1",
+                            }
+                        ],
+                        "final_output_alias": "get_1",
+                        "normalization": {"mode": "records_contract_v1"},
+                    },
+                },
+                connect_timeout_seconds=5,
+                read_timeout_seconds=30,
+                session=session,
+            )
+
+        self.assertEqual(exc.exception.category, "invalid_request_configuration")
 
     @patch(
         "connectors.custom_api.socket.getaddrinfo",
@@ -2329,6 +2863,188 @@ class CustomApiExecutionTests(TestCase):
         self.assertEqual(
             result.summary["executed_steps"][1]["http_status"],
             200,
+        )
+
+    @patch(
+        "connectors.custom_api.socket.getaddrinfo",
+        return_value=[(None, None, None, None, ("8.8.8.8", 443))],
+    )
+    def test_linear_plan_supports_first_step_continuation_and_iterated_pagination(
+        self,
+        _mock_getaddrinfo,
+    ):
+        session = _SequenceSession(
+            [
+                _FakeResponse(
+                    json_payload={
+                        "result": [
+                            {"id": "zone-1", "name": "example.com", "account": "omit"},
+                            {"id": "zone-2", "name": "example.net", "account": "omit"},
+                        ]
+                    },
+                    content=(
+                        b'{"result":[{"id":"zone-1","name":"example.com","account":"omit"},'
+                        b'{"id":"zone-2","name":"example.net","account":"omit"}]}'
+                    ),
+                ),
+                _FakeResponse(
+                    json_payload={
+                        "result": [
+                            {
+                                "id": "record-1",
+                                "name": "origin.example.com",
+                                "content": "192.0.2.10",
+                            }
+                        ]
+                    },
+                    content=(
+                        b'{"result":[{"id":"record-1","name":"origin.example.com",'
+                        b'"content":"192.0.2.10"}]}'
+                    ),
+                ),
+                _FakeResponse(
+                    json_payload={"result": []},
+                    content=b'{"result":[]}',
+                ),
+                _FakeResponse(
+                    json_payload={
+                        "result": [
+                            {
+                                "id": "record-2",
+                                "name": "origin.example.net",
+                                "content": "192.0.2.20",
+                            }
+                        ]
+                    },
+                    content=(
+                        b'{"result":[{"id":"record-2","name":"origin.example.net",'
+                        b'"content":"192.0.2.20"}]}'
+                    ),
+                ),
+                _FakeResponse(
+                    json_payload={"result": []},
+                    content=b'{"result":[]}',
+                ),
+            ]
+        )
+
+        result = execute_custom_api_execution_plan(
+            {
+                "base_url": "https://api.example.com",
+                "auth": {"mode": "none"},
+                "execution_plan": {
+                    "contract_version": "generic_api.v1",
+                    "execution_mode": "linear_steps",
+                    "steps": [
+                        {
+                            "step_key": "get_1",
+                            "step_type": "connector_get",
+                            "request": {
+                                "path": "/zones",
+                                "query_params": {"per_page": 50},
+                            },
+                            "limits": {
+                                "timeout_seconds": 30,
+                                "max_response_bytes": 4096,
+                            },
+                            "pagination": {
+                                "mode": "page_number",
+                                "page_param": "page",
+                                "start_page": 1,
+                                "max_pages": 1,
+                                "continuation": {
+                                    "enabled": True,
+                                    "max_partitions": 20,
+                                },
+                            },
+                            "response_handling": {"records_path": "result"},
+                            "normalization": {
+                                "mode": "records_contract_v1",
+                                "field_allowlist": ["id", "name"],
+                            },
+                            "output_alias": "get_1",
+                        },
+                        {
+                            "step_key": "get_2",
+                            "step_type": "connector_get",
+                            "request": {
+                                "path": "/zones/{{ record.id }}/dns_records",
+                                "query_params": {"per_page": 100},
+                            },
+                            "limits": {
+                                "timeout_seconds": 30,
+                                "max_response_bytes": 4096,
+                            },
+                            "pagination": {
+                                "mode": "page_number",
+                                "page_param": "page",
+                                "start_page": 1,
+                                "max_pages": 2,
+                            },
+                            "iteration": {
+                                "mode": "for_each_record",
+                                "records_source": "get_1.records",
+                                "preserved_parent_fields": ["id", "name"],
+                            },
+                            "response_handling": {"records_path": "result"},
+                            "normalization": {
+                                "mode": "records_contract_v1",
+                                "field_allowlist": ["id", "name"],
+                            },
+                            "output_alias": "get_2",
+                        },
+                    ],
+                    "final_output_alias": "get_2",
+                    "normalization": {"mode": "records_contract_v1"},
+                },
+            },
+            connect_timeout_seconds=5,
+            read_timeout_seconds=30,
+            session=session,
+        )
+
+        self.assertEqual(
+            result.records,
+            [
+                {
+                    "id": "record-1",
+                    "name": "origin.example.com",
+                    "parent_context": {
+                        "id": "zone-1",
+                        "name": "example.com",
+                    },
+                },
+                {
+                    "id": "record-2",
+                    "name": "origin.example.net",
+                    "parent_context": {
+                        "id": "zone-2",
+                        "name": "example.net",
+                    },
+                },
+            ],
+        )
+        self.assertNotIn("content", result.records[0])
+        self.assertEqual(
+            result.summary["executed_steps"][0]["pagination"]["continuation"],
+            {
+                "request_step_key": "get_1",
+                "mode": "page_number",
+                "has_more": True,
+                "resume_value": 2,
+            },
+        )
+        self.assertEqual(
+            result.summary["executed_steps"][1]["pagination"]["stopped_reason"],
+            "iterated_pages_complete",
+        )
+        self.assertEqual(
+            result.summary["executed_steps"][1]["iteration"]["requests_executed"],
+            4,
+        )
+        self.assertEqual(
+            [call["params"]["page"] for call in session.calls],
+            [1, 1, 2, 1, 2],
         )
 
     @patch(
