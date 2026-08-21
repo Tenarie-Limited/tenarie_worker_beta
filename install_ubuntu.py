@@ -412,7 +412,9 @@ def compose_command(*arguments: str) -> list[str]:
 def configure_worker_services() -> None:
     """Validate, build, and start the narrowly scoped connector-worker stack."""
     run(compose_command("config", "--quiet"), cwd=SERVICE_ROOT)
-    run(compose_command("build"), cwd=SERVICE_ROOT)
+    # Both worker services intentionally share one build context and image tag.
+    # Building one canonical service avoids concurrent exporters racing for it.
+    run(compose_command("build", "worker-poller"), cwd=SERVICE_ROOT)
     run(
         compose_command("up", "--detach", "redis", "worker-executor", "worker-poller"),
         cwd=SERVICE_ROOT,

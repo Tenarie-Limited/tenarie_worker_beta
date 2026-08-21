@@ -220,7 +220,7 @@ Then move the workflow to `Active`.
 For the compose-based runtime:
 
 ```bash
-docker compose build
+docker compose build worker-poller
 docker compose up -d redis worker-executor worker-poller
 docker compose logs -f worker-poller worker-executor
 ```
@@ -235,7 +235,8 @@ TENARIE_DOCKER_CORE_HOST_ALIAS=your-tenant.tenarie.local
 Then recreate the worker services:
 
 ```bash
-docker compose up -d --build --force-recreate worker-executor worker-poller
+docker compose build worker-poller
+docker compose up -d --force-recreate worker-executor worker-poller
 ```
 
 Or, for a quick direct run:

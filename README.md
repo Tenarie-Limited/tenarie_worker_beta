@@ -315,7 +315,7 @@ Typical flow:
 
 ```bash
 cd services/connector_worker
-docker compose build
+docker compose build worker-poller
 docker compose up -d redis worker-executor worker-poller
 docker compose ps
 docker compose logs -f redis worker-poller worker-executor
@@ -359,7 +359,8 @@ containers:
 
 ```bash
 cd services/connector_worker
-docker compose up -d --build --force-recreate worker-poller worker-executor
+docker compose build worker-poller
+docker compose up -d --force-recreate worker-poller worker-executor
 ```
 
 Manual broker-aware healthcheck:

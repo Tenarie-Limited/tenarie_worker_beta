@@ -119,6 +119,7 @@ class DockerInstallationTests(unittest.TestCase):
         commands = [item.args[0] for item in run.call_args_list]
         self.assertIn("config", commands[0])
         self.assertIn("build", commands[1])
+        self.assertEqual(commands[1][-1], "worker-poller")
         self.assertIn("up", commands[2])
         self.assertEqual(commands[2][-3:], ["redis", "worker-executor", "worker-poller"])
 
