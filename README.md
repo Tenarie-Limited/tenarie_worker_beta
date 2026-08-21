@@ -132,6 +132,48 @@ Local development convenience:
 The example env file is at [`env.example`](./env.example).
 Keep your real `.env` local only; this repository includes a service-local [`.gitignore`](./.gitignore) so it is not committed by default.
 
+## Ubuntu 24.04 installer
+
+For a clean Ubuntu 24.04 server or an existing worker installation, run the
+guided installer from a clean, reviewed worker checkout:
+
+```bash
+sudo python3 install_ubuntu.py
+```
+
+The installer verifies Ubuntu 24.04 and Python 3.12+, installs Docker Engine
+and the Docker Compose plugin when needed, prompts for the Tenarie Core HTTPS
+base URL, worker API key, worker identifier, and capabilities, then starts the
+bundled Redis, poller, and executor services.
+
+It renders `.env` with a persistent Django secret and Redis password on a new
+installation. On an existing installation, it retains existing Django and
+Redis secrets unless you explicitly choose to rotate them, and preserves
+connector-specific environment assignments such as provider API tokens. The
+file is atomically written with `0600` permissions; neither its values nor the
+worker API key are printed by the installer.
+
+The installer does not open firewall ports or test remote provider access. The
+server needs outbound HTTPS access to Tenarie Core and to each approved
+provider API. It also requires a clean Git checkout so the output can record
+the source commit and local worker image ID; the beta image tag is not a
+release identity.
+
+After the installer completes, add each connector's local secret to `.env`.
+The environment-variable name must exactly match that Connector auth
+reference's key, for example:
+
+```env
+TENARIE_CONTROL_TESTS_SOURCE_TOKEN=<source-api-token>
+```
+
+Then rerun `sudo python3 install_ubuntu.py`, or recreate only the worker
+containers:
+
+```bash
+sudo docker compose up -d --force-recreate worker-executor worker-poller
+```
+
 ### Controlled synthetic lifecycle validation
 
 `synthetic_async:v1` is excluded from the example worker's active capability
